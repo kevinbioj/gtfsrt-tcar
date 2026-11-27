@@ -443,6 +443,14 @@ export const MISSED_TRIP_GRACE = Temporal.Duration.from({ minutes: 5 }).total("s
  * les courses qui roulent, et toutes passeraient pour absentes.
  */
 export const MISSED_TRIP_FEED_STALENESS = Temporal.Duration.from({ minutes: 3 }).total("seconds");
+/**
+ * Silence au-delà duquel plus aucun véhicule du flux des positions SAE n'a été mis à jour — d'après le
+ * plus récent `vehicle.timestamp` — et une course sans véhicule ne prouve plus qu'elle manque : les
+ * courses `ghost` ne se constatent plus, et celles déjà constatées ne sont plus publiées supprimées
+ * (cf. `useMissedTrips`). Le flux peut en effet planter en gardant un en-tête frais et une poignée de
+ * véhicules figés depuis des heures.
+ */
+export const MISSED_TRIP_VEHICLE_SILENCE = Temporal.Duration.from({ minutes: 2, seconds: 30 }).total("seconds");
 
 /**
  * Écart toléré entre l'instant d'un relevé et l'horaire théorique d'une course déviée pour que le

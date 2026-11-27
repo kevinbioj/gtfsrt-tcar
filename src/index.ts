@@ -553,6 +553,11 @@ async function poll() {
 	const legacyVehicles = new Set(legacyOnly);
 	const vehicles = [...feed.entity.map((entity) => entity.vehicle), ...legacyOnly];
 
+	// Le flux plante parfois en gardant un en-tête frais et une poignée de véhicules figés depuis des
+	// heures : c'est la mise à jour du plus récent véhicule qui dit s'il voit encore le réseau.
+	const latestVehicleUpdate = Math.max(0, ...vehicles.map((vehicle) => Number(vehicle?.timestamp ?? 0)));
+	if (latestVehicleUpdate > 0) missedTrips.vehicleUpdated(latestVehicleUpdate, nowSeconds);
+
 	for (const vehicle of vehicles) {
 		// « TCAR:Vehicle::6232:LOC » → « 6232 », le numéro de parc que publient aussi les deux flux
 		// de vérification.
@@ -1196,7 +1201,7 @@ async function pollTripUpdates() {
 
 		// Les courses qui ne circulent pas faute de matériel. Le constat ne se fait que sur un flux SAE
 		// qui a répondu ce tour-ci, frais et non vide : faute de quoi toutes passeraient pour absentes.
-		const { detected, paused } = missedTrips.evaluate({
+		const { detected, paused, ghostsPaused } = missedTrips.evaluate({
 			present: presentRuns,
 			tripFeedHealthy: isFreshFeed(feed, nowSeconds),
 			judged: (tripId, midnight) =>
@@ -1229,7 +1234,7 @@ async function pollTripUpdates() {
 
 		const missedCounts = missedTrips.counts(nowSeconds);
 		console.log(
-			`✓ ${store.tripUpdates.size} trip updates (${[...sourceTrips].map(([network, count]) => `${count} ${network}`).join(", ")} from sources; ${realtimeTrips} realtime, ${scheduleOnly} source without realtime, ${cancelledTrips} source cancelled, ${scheduled.size} rebuilt from schedule, ${store.tripDepartures.size} departures announced, ${unresolvedTrips} unresolved trips, ${legacyTrips} relayed from the legacy feed, ${discardedLegacyTrips} legacy trips discarded, ${missedCounts.cancelled} missed (${missedCounts.ongoing} in progress)${missedCounts.restored > 0 ? ` + ${missedCounts.restored} restored` : ""}${paused ? ", missed-trip detection paused" : ""}).`,
+			`✓ ${store.tripUpdates.size} trip updates (${[...sourceTrips].map(([network, count]) => `${count} ${network}`).join(", ")} from sources; ${realtimeTrips} realtime, ${scheduleOnly} source without realtime, ${cancelledTrips} source cancelled, ${scheduled.size} rebuilt from schedule, ${store.tripDepartures.size} departures announced, ${unresolvedTrips} unresolved trips, ${legacyTrips} relayed from the legacy feed, ${discardedLegacyTrips} legacy trips discarded, ${missedCounts.cancelled} missed (${missedCounts.ongoing} in progress)${missedCounts.restored > 0 ? ` + ${missedCounts.restored} restored` : ""}${missedCounts.suspended > 0 ? ` + ${missedCounts.suspended} suspended` : ""}${paused ? ", missed-trip detection paused" : ghostsPaused ? ", ghost detection paused (no vehicle updated)" : ""}).`,
 		);
 
 		rebuildDetourEntities();

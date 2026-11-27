@@ -1,5 +1,5 @@
 import type GtfsRealtime from "gtfs-realtime-bindings";
-import { FINISHED_TRIP_RETENTION, MISSED_TRIP_GRACE } from "../config.js";
+import { FINISHED_TRIP_RETENTION, MISSED_TRIP_GRACE, MISSED_TRIP_VEHICLE_SILENCE } from "../config.js";
 import { HOME_NETWORK, networkOf } from "../utils/network.js";
 import { type ServiceDay, type ServiceRun, serviceDays, tripRun } from "./scheduled-trips.js";
 import type { StaticGtfs, TripStop } from "./use-static-gtfs.js";
@@ -65,7 +65,11 @@ const VEHICLE_FEED_SILENCE = 60;
  *    annonce un écart à l'horaire — n'est plus jamais tenue pour non honorée de la journée : c'est
  *    ce qui laisse en paix celle qui s'est achevée normalement, fût-ce en avance ;
  *  - rien ne se constate quand l'un des deux flux SAE est en panne : toutes les courses y
- *    passeraient pour absentes.
+ *    passeraient pour absentes ;
+ *  - une course `ghost` ne se constate, ni ne se publie supprimée, que si au moins un véhicule du
+ *    flux des positions a été mis à jour depuis {@link MISSED_TRIP_VEHICLE_SILENCE} : un flux qui a
+ *    planté peut garder un en-tête frais et quelques véhicules figés, et plus aucune course n'y
+ *    porterait de véhicule.
  *
  * Un constat tient jusqu'au bout de la journée, même quand la course sort du flux SAE à son heure
  * d'arrivée ; il tombe dès que la course fait la preuve qu'elle roule — un véhicule rattaché en
@@ -84,6 +88,12 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Miss
 	const restoredAt = new Map(restored?.restored ?? []);
 	/** Le dernier relevé exploitable du flux des positions SAE, en secondes epoch. */
 	let vehicleFeedAt: number | undefined;
+	/** La plus récente mise à jour d'un véhicule du flux des positions SAE, en secondes epoch. */
+	let vehicleUpdatedAt: number | undefined;
+
+	/** Plus aucun véhicule n'est mis à jour : l'absence de véhicule sur une course ne prouve plus rien. */
+	const ghostsSuspended = (nowSeconds: number) =>
+		vehicleUpdatedAt === undefined || nowSeconds - vehicleUpdatedAt > MISSED_TRIP_VEHICLE_SILENCE;
 
 	/**
 	 * Oublie les journées révolues : tout ce qui date d'avant-hier, et les courses de la veille arrivées
@@ -112,6 +122,10 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Miss
 
 	const isMissedRun = (run: string) => missed.has(run) && !served.has(run);
 
+	/** La course constatée non honorée est-elle à publier supprimée en ce moment ? */
+	const isPublishedCancelled = (run: string, nowSeconds: number) =>
+		isMissedRun(run) && !restoredAt.has(run) && !(missed.get(run)?.reason === "ghost" && ghostsSuspended(nowSeconds));
+
 	prune(Math.floor(Date.now() / 1000));
 
 	return {
@@ -123,6 +137,15 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Miss
 		/** Le flux des positions SAE a répondu, avec des véhicules et un relevé frais. */
 		vehicleFeedReceived(nowSeconds: number): void {
 			vehicleFeedAt = nowSeconds;
+		},
+
+		/**
+		 * La plus récente mise à jour d'un véhicule dans ce relevé du flux des positions SAE. Bornée à
+		 * l'instant du relevé : un horodatage dans le futur ne repousse pas le garde-fou.
+		 */
+		vehicleUpdated(timestamp: number, nowSeconds: number): void {
+			const bounded = Math.min(timestamp, nowSeconds);
+			if (vehicleUpdatedAt === undefined || bounded > vehicleUpdatedAt) vehicleUpdatedAt = bounded;
 		},
 
 		/**
@@ -145,7 +168,8 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Miss
 		 *  - `judged` : la course relève-t-elle de ce constat — ligne à vrai temps réel, course qu'aucune
 		 *    modification n'annule déjà.
 		 *
-		 * Rend les courses nouvellement constatées, pour le journal.
+		 * Rend les courses nouvellement constatées, pour le journal, et si les constats `ghost` sont
+		 * suspendus faute de véhicule mis à jour (cf. {@link MISSED_TRIP_VEHICLE_SILENCE}).
 		 */
 		evaluate({
 			present,
@@ -157,7 +181,7 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Miss
 			tripFeedHealthy: boolean;
 			judged: (tripId: string, midnight: number) => boolean;
 			nowSeconds: number;
-		}): { detected: MissedTrip[]; paused: boolean } {
+		}): { detected: MissedTrip[]; paused: boolean; ghostsPaused: boolean } {
 			prune(nowSeconds);
 			const gtfs = staticGtfs.data;
 			const days = serviceDays(gtfs, [-1, 0]);
@@ -173,7 +197,8 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Miss
 
 			const paused =
 				!tripFeedHealthy || vehicleFeedAt === undefined || nowSeconds - vehicleFeedAt > VEHICLE_FEED_SILENCE;
-			if (paused) return { detected: [], paused };
+			const ghostsPaused = ghostsSuspended(nowSeconds);
+			if (paused) return { detected: [], paused, ghostsPaused };
 
 			const detected: MissedTrip[] = [];
 			for (const { date, midnight, services } of days) {
@@ -190,6 +215,8 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Miss
 
 						// Publiée, elle l'est sans écart — sinon elle aurait fait la preuve qu'elle roule.
 						const reason: MissedReason = present.has(run) ? "ghost" : "absent";
+						// Sans véhicule mis à jour, celle-là reste à juger : elle le sera au retour du flux.
+						if (reason === "ghost" && ghostsPaused) continue;
 						const trip: MissedTrip = { tripId, date, reason, detectedAt: nowSeconds };
 						missed.set(run, trip);
 						detected.push(trip);
@@ -197,13 +224,12 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Miss
 				}
 			}
 
-			return { detected, paused };
+			return { detected, paused, ghostsPaused };
 		},
 
 		/** La course est-elle à publier supprimée ? */
 		isCancelled(tripId: string, date: string): boolean {
-			const run = tripRun(tripId, date);
-			return isMissedRun(run) && !restoredAt.has(run);
+			return isPublishedCancelled(tripRun(tripId, date), Math.floor(Date.now() / 1000));
 		},
 
 		/**
@@ -226,17 +252,23 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Miss
 
 		/**
 		 * Combien de courses sont publiées supprimées dans la journée, combien le sont en ce moment — celles
-		 * dont l'heure d'arrivée théorique n'est pas passée —, et combien ont été rétablies.
+		 * dont l'heure d'arrivée théorique n'est pas passée —, combien ont été rétablies, et combien ne
+		 * sont plus publiées supprimées faute de véhicule mis à jour (cf. {@link MISSED_TRIP_VEHICLE_SILENCE}).
 		 */
-		counts(nowSeconds: number): { cancelled: number; ongoing: number; restored: number } {
+		counts(nowSeconds: number): { cancelled: number; ongoing: number; restored: number; suspended: number } {
 			const days = serviceDays(staticGtfs.data, [-1, 0]);
 			let cancelled = 0;
 			let ongoing = 0;
 			let restored = 0;
+			let suspended = 0;
 			for (const [run, { tripId, date }] of missed) {
 				if (served.has(run)) continue;
 				if (restoredAt.has(run)) {
 					restored += 1;
+					continue;
+				}
+				if (!isPublishedCancelled(run, nowSeconds)) {
+					suspended += 1;
 					continue;
 				}
 				cancelled += 1;
@@ -244,7 +276,7 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Miss
 				const arrival = staticGtfs.data.tripArrivals.get(tripId);
 				if (midnight !== undefined && arrival !== undefined && midnight + arrival >= nowSeconds) ongoing += 1;
 			}
-			return { cancelled, ongoing, restored };
+			return { cancelled, ongoing, restored, suspended };
 		},
 	};
 }
