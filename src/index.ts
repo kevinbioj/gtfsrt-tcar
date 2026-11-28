@@ -19,7 +19,7 @@ import {
 	LINE_CARTRIDGES_URL,
 	MISSED_TRIP_EXEMPTIONS,
 	MISSED_TRIP_FEED_STALENESS,
-	NON_REALTIME_DESTINATIONS,
+	NON_REALTIME_TRIPS,
 	PORT,
 	PREFERRED_POSITION_STALENESS,
 	REALTIME_LINES,
@@ -823,16 +823,32 @@ function describeLocation(location: VehicleLocation | undefined): string {
 
 /**
  * La source a-t-elle un vrai temps réel pour cette course TCAR ? Il faut que sa ligne en ait un
- * (cf. `REALTIME_LINES`), et que sa destination n'en soit pas écartée (cf. `NON_REALTIME_DESTINATIONS`).
+ * (cf. `REALTIME_LINES`), et que son parcours n'en soit pas écarté (cf. `NON_REALTIME_TRIPS`).
  */
 function hasSourceRealtime(lineId: string, tripId: string | null | undefined): boolean {
 	if (!REALTIME_LINES.has(lineId)) return false;
-	const excluded = NON_REALTIME_DESTINATIONS.get(lineId);
-	if (excluded === undefined) return true;
-	const headsign = tripId ? staticGtfs.data.trips.get(tripId)?.headsign : undefined;
-	if (headsign === undefined) return true;
-	const wanted = normalizeStopName(headsign);
-	return !excluded.some((name) => normalizeStopName(name) === wanted);
+	const excluded = NON_REALTIME_TRIPS.get(lineId);
+	if (excluded === undefined || !tripId) return true;
+	const gtfs = staticGtfs.data;
+	const trip = gtfs.trips.get(tripId);
+	if (trip === undefined) return true;
+	const stops = gtfs.tripStopSequences.get(tripId);
+	const nameOf = (stopId: string | undefined) => (stopId === undefined ? undefined : gtfs.stopNames.get(stopId)) ?? "";
+	const origin = nameOf(stops?.[0]?.stopId);
+	const destination = nameOf(stops?.at(-1)?.stopId);
+	const matches = (name: string, stopName: string) =>
+		stopName !== "" && normalizeStopName(name) === normalizeStopName(stopName);
+	return !excluded({
+		tripId,
+		serviceId: trip.serviceId,
+		directionId: trip.directionId,
+		origin,
+		destination,
+		headsign: trip.headsign,
+		departure: startTimeOf(gtfs, tripId) ?? "",
+		from: (name) => matches(name, origin),
+		to: (name) => matches(name, destination),
+	});
 }
 
 /**

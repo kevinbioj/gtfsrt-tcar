@@ -1,8 +1,8 @@
 import type { RelayedNetwork } from "./gtfs-rt/use-relayed-networks.js";
 
 /**
- * Lignes TCAR dont le temps réel de la source est authentique, hormis certaines destinations (cf.
- * {@link NON_REALTIME_DESTINATIONS}). Ailleurs, la source rebadge l'horaire théorique en temps réel :
+ * Lignes TCAR dont le temps réel de la source est authentique, hormis certains parcours (cf.
+ * {@link NON_REALTIME_TRIPS}). Ailleurs, la source rebadge l'horaire théorique en temps réel :
  * ses véhicules ne sont jamais publiés — tout au plus rafraîchit-on la position d'un véhicule déjà
  * connu — et ses trip updates sont réduits aux seules suppressions d'arrêt (cf. `keepOnlySkippedStops`).
  *
@@ -34,15 +34,43 @@ export const REALTIME_LINES = new Set([
 ]);
 
 /**
- * Courses écartées du temps réel de la source bien que leur ligne figure dans {@link REALTIME_LINES} :
- * ligne → destinations (`trip_headsign` du GTFS statique). Elles sont traitées comme celles d'une
- * ligne sans vrai temps réel — véhicule jamais publié depuis elles, trip update réduit aux
- * suppressions d'arrêt.
- *
- * Rapprochées comme les destinations de {@link LINE_DESTINATIONS} : casse, accents et ponctuation
- * n'ont pas d'importance, le reste doit correspondre.
+ * Une course TCAR telle que le GTFS statique la décrit, soumise aux règles de {@link NON_REALTIME_TRIPS}.
  */
-export const NON_REALTIME_DESTINATIONS = new Map<string, string[]>([["20", ["Boulingrin"]]]);
+export type NonRealtimeCandidate = {
+	tripId: string;
+	serviceId: string;
+	directionId: number;
+	/** Nom du premier arrêt, tel que le GTFS l'écrit ; vide s'il est inconnu. */
+	origin: string;
+	/** Nom du dernier arrêt, tel que le GTFS l'écrit ; vide s'il est inconnu. */
+	destination: string;
+	/** Destination affichée (`trip_headsign`), qui peut différer du dernier arrêt. */
+	headsign: string;
+	/**
+	 * Départ théorique du premier arrêt, « HH:MM:SS » comme le GTFS l'écrit — donc au-delà de
+	 * « 24:00:00 » pour une course qui part après minuit ; vide s'il est inconnu.
+	 */
+	departure: string;
+	/** La course part-elle de cet arrêt ? Casse, accents et ponctuation n'y comptent pas. */
+	from(name: string): boolean;
+	/** La course finit-elle à cet arrêt ? Casse, accents et ponctuation n'y comptent pas. */
+	to(name: string): boolean;
+};
+
+/**
+ * Courses écartées du temps réel de la source bien que leur ligne figure dans {@link REALTIME_LINES} :
+ * ligne → règle qui reconnaît, parmi les courses de la ligne, celles à écarter. Elles sont traitées
+ * comme celles d'une ligne sans vrai temps réel — véhicule jamais publié depuis elles, trip update
+ * réduit aux suppressions d'arrêt.
+ *
+ * Une course que le GTFS statique ne connaît pas n'est jamais écartée.
+ */
+export const NON_REALTIME_TRIPS = new Map<string, (trip: NonRealtimeCandidate) => boolean>([
+	// Doublages TNI
+	["05", (trip) => trip.serviceId.startsWith("TCAR_ROUGE_ME_") && trip.to("Théâtre des Arts (Quais)")],
+	["20", (trip) => trip.from("Waddington") && trip.to("Boulingrin")],
+	["22", (trip) => trip.from("Gare-Rue Verte") && trip.to("Parc de la Vatine")],
+]);
 
 export const PORT = 3000;
 /** Source des positions et des courses : le GTFS-RT du SAE, compact et gzippé (~7 Ko). */
