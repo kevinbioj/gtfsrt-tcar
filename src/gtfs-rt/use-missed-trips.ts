@@ -166,7 +166,9 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Miss
 		 *    et si elles annoncent un écart à l'horaire (cf. {@link deviatesFromSchedule}) ;
 		 *  - `tripFeedHealthy` : le flux des trip updates SAE a répondu ce tour-ci, frais et non vide ;
 		 *  - `judged` : la course relève-t-elle de ce constat — ligne à vrai temps réel, course qu'aucune
-		 *    modification n'annule déjà.
+		 *    modification n'annule déjà ;
+		 *  - `exempt` : la course est-elle soustraite au constat ce jour-là (cf. `MISSED_TRIP_EXEMPTIONS`) —
+		 *    elle n'est pas jugée, et le constat qu'on en avait déjà fait est oublié.
 		 *
 		 * Rend les courses nouvellement constatées, pour le journal, et si les constats `ghost` sont
 		 * suspendus faute de véhicule mis à jour (cf. {@link MISSED_TRIP_VEHICLE_SILENCE}).
@@ -175,16 +177,27 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Miss
 			present,
 			tripFeedHealthy,
 			judged,
+			exempt,
 			nowSeconds,
 		}: {
 			present: ReadonlyMap<string, boolean>;
 			tripFeedHealthy: boolean;
 			judged: (tripId: string, midnight: number) => boolean;
+			exempt: (tripId: string, midnight: number) => boolean;
 			nowSeconds: number;
 		}): { detected: MissedTrip[]; paused: boolean; ghostsPaused: boolean } {
 			prune(nowSeconds);
 			const gtfs = staticGtfs.data;
 			const days = serviceDays(gtfs, [-1, 0]);
+
+			// Une course soustraite au constat n'est plus publiée supprimée, même constatée avant
+			// l'exemption — ou par un producteur qui ne la connaissait pas.
+			for (const [run, { tripId, date }] of missed) {
+				const midnight = days.find((day) => day.date === date)?.midnight;
+				if (midnight === undefined || !exempt(tripId, midnight)) continue;
+				missed.delete(run);
+				restoredAt.delete(run);
+			}
 
 			// Une course partie qui annonce un écart roule : la preuve vaut même passée son heure d'arrivée,
 			// pour une course en retard qu'on aurait d'abord vue manquer.
@@ -211,7 +224,7 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Miss
 
 						const run = tripRun(tripId, date);
 						if (served.has(run) || missed.has(run)) continue;
-						if (networkOf(tripId) !== HOME_NETWORK || !judged(tripId, midnight)) continue;
+						if (networkOf(tripId) !== HOME_NETWORK || exempt(tripId, midnight) || !judged(tripId, midnight)) continue;
 
 						// Publiée, elle l'est sans écart — sinon elle aurait fait la preuve qu'elle roule.
 						const reason: MissedReason = present.has(run) ? "ghost" : "absent";

@@ -451,6 +451,19 @@ export const MISSED_TRIP_FEED_STALENESS = Temporal.Duration.from({ minutes: 3 })
  * véhicules figés depuis des heures.
  */
 export const MISSED_TRIP_VEHICLE_SILENCE = Temporal.Duration.from({ minutes: 2, seconds: 30 }).total("seconds");
+/**
+ * Lignes TCAR soustraites au constat des courses non honorées (cf. `useMissedTrips`), certains jours
+ * de la semaine : ligne → jours de service, numérotés comme `Temporal` et le GTFS — 1 pour le lundi,
+ * 7 pour le dimanche. Le SAE y est en panne, et ses courses y passeraient toutes pour supprimées.
+ *
+ * Le jour est celui de la journée de service de la course, pas celui de l'horloge. Une course déjà
+ * constatée sur l'une de ces lignes ce jour-là n'est plus publiée supprimée.
+ */
+export const MISSED_TRIP_EXEMPTIONS = new Map<string, readonly number[]>([
+	// Panne du SAE le samedi (2026-11-28).
+	["10", [6]],
+	["43", [6]],
+]);
 
 /**
  * Écart toléré entre l'instant d'un relevé et l'horaire théorique d'une course déviée pour que le

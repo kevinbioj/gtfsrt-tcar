@@ -17,6 +17,7 @@ import {
 	LEGACY_TRIP_UPDATES_URL,
 	LINE_CARTRIDGES_INTERVAL,
 	LINE_CARTRIDGES_URL,
+	MISSED_TRIP_EXEMPTIONS,
 	MISSED_TRIP_FEED_STALENESS,
 	NON_REALTIME_DESTINATIONS,
 	PORT,
@@ -835,6 +836,21 @@ function hasSourceRealtime(lineId: string, tripId: string | null | undefined): b
 }
 
 /**
+ * La course est-elle soustraite au constat des courses non honorées, sa journée de service tombant un
+ * jour où le SAE de sa ligne est en panne (cf. {@link MISSED_TRIP_EXEMPTIONS}) ? `midnight` est le
+ * minuit de Paris de cette journée.
+ */
+function isMissedTripExempt(tripId: string, midnight: number): boolean {
+	const lineId = staticGtfs.data.trips.get(tripId)?.routeId.split(":").at(-1);
+	const days = lineId === undefined ? undefined : MISSED_TRIP_EXEMPTIONS.get(lineId);
+	if (days === undefined) return false;
+	const dayOfWeek = Temporal.Instant.fromEpochMilliseconds(midnight * 1000).toZonedDateTimeISO(
+		"Europe/Paris",
+	).dayOfWeek;
+	return days.includes(dayOfWeek);
+}
+
+/**
  * La girouette du véhicule selon l'instantané SAE, ou une chaîne vide lorsqu'il l'ignore ou que son
  * relevé est périmé. L'instantané n'est rechargé que toutes les cinq minutes : la fraîcheur se
  * contrôle à la lecture, pas au chargement.
@@ -1207,6 +1223,7 @@ async function pollTripUpdates() {
 			judged: (tripId, midnight) =>
 				hasSourceRealtime(staticGtfs.data.trips.get(tripId)?.routeId.split(":").at(-1) ?? "", tripId) &&
 				!isCancelled(modificationIndex.cancelIndex, staticGtfs.data, tripId, midnight),
+			exempt: isMissedTripExempt,
 			nowSeconds,
 		});
 		for (const trip of detected) console.log(`\t➔ ${describeMissedTrip(trip)}`);
