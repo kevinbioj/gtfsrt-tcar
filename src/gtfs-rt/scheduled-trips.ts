@@ -94,6 +94,11 @@ export type ServiceRun = { tripId: string; date: string };
  * balance toutes les versions de la course (cf. `courseVersions`), et non la seule annoncée ; sans
  * quoi celle du samedi, jugée valide demain, sortirait avec la journée de demain.
  *
+ * Une course que le GTFS a éclatée (cf. `splitTrips`) n'a pour versions que celles qui la remplacent :
+ * le SAE annonce la course d'origine, le GTFS dit lesquelles en tiennent lieu, chacune sur son service.
+ * Le calendrier choisit celle du jour ; l'horaire, la journée — une part écrite « 24:35 » relève de la
+ * veille, comme toute course.
+ *
  * Ne sont retenues que les journées où le service de la version examinée circule réellement : le
  * calendrier écarte à lui seul la plupart des ambiguïtés, l'horaire tranche le reste.
  */
@@ -106,7 +111,8 @@ export function resolveServiceRun(
 	const courseKey = gtfs.tripCourseKeys.get(tripId);
 	// Course absente de l'index : elle n'a pas d'horaire, donc pas de version connue. Elle reste seule
 	// candidate — le calendrier tranchera, ou personne.
-	const versions = (courseKey === undefined ? undefined : gtfs.courseVersions.get(courseKey)) ?? [tripId];
+	const versions = gtfs.splitTrips.get(tripId) ??
+		(courseKey === undefined ? undefined : gtfs.courseVersions.get(courseKey)) ?? [tripId];
 
 	let best: ServiceRun | undefined;
 	let bestDistance = Number.POSITIVE_INFINITY;

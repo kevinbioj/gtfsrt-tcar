@@ -187,6 +187,13 @@ export type StaticGtfs = {
 	 * {@link canonicalStopId} et {@link canonicalStopIds}).
 	 */
 	splitStops: Map<string, SplitStop[]>;
+	/**
+	 * tripId de la source → courses qui la remplacent (`split_trips.txt`). Le GTFS de tout Astuce éclate
+	 * une course que la source décrit d'un tenant en plusieurs, chacune sur son service — et souvent sa
+	 * voiture —, quand le SAE continue d'annoncer la course d'origine. C'est parmi celles-là, et elles
+	 * seules, qu'on cherche celle qui circule (cf. `resolveServiceRun`).
+	 */
+	splitTrips: Map<string, string[]>;
 };
 
 /** Le quai qui remplace un arrêt éclaté, pour une ligne et un sens donnés. */
@@ -469,6 +476,7 @@ async function loadGtfs(url: string): Promise<{ data: StaticGtfs; signature: str
 		stations: new Map(),
 		mergedStops: new Map(),
 		splitStops: new Map(),
+		splitTrips: new Map(),
 	};
 
 	try {
@@ -491,7 +499,8 @@ async function loadGtfs(url: string): Promise<{ data: StaticGtfs; signature: str
 				file.name === "calendar_dates.txt" ||
 				file.name === "areas.txt" ||
 				file.name === "merged_stops.txt" ||
-				file.name === "split_stops.txt",
+				file.name === "split_stops.txt" ||
+				file.name === "split_trips.txt",
 		});
 
 		if (!files["stops.txt"] || !files["trips.txt"]) {
@@ -513,6 +522,7 @@ async function loadGtfs(url: string): Promise<{ data: StaticGtfs; signature: str
 			? buildMergedStops(decoder.decode(files["merged_stops.txt"]))
 			: new Map();
 		const splitStops = files["split_stops.txt"] ? buildSplitStops(decoder.decode(files["split_stops.txt"])) : new Map();
+		const splitTrips = files["split_trips.txt"] ? buildSplitTrips(decoder.decode(files["split_trips.txt"])) : new Map();
 		const calendars = files["calendar.txt"] ? buildCalendar(decoder.decode(files["calendar.txt"])) : new Map();
 		const calendarExceptions = files["calendar_dates.txt"]
 			? buildCalendarDates(decoder.decode(files["calendar_dates.txt"]))
@@ -554,7 +564,7 @@ async function loadGtfs(url: string): Promise<{ data: StaticGtfs; signature: str
 		}
 
 		console.log(
-			`✓ Loaded ${stopNameIndex.size} stop names, ${routeDirections.size} routes, ${itineraries} route itineraries, ${tripStopSequences.size} trip schedules, ${shapes.size} shapes, ${serviceTrips.size} services, ${courseVersions.size} courses, ${mergedStops.size} merged stops, ${splitStops.size} split stops from GTFS.`,
+			`✓ Loaded ${stopNameIndex.size} stop names, ${routeDirections.size} routes, ${itineraries} route itineraries, ${tripStopSequences.size} trip schedules, ${shapes.size} shapes, ${serviceTrips.size} services, ${courseVersions.size} courses, ${mergedStops.size} merged stops, ${splitStops.size} split stops, ${splitTrips.size} split trips from GTFS.`,
 		);
 		return {
 			data: {
@@ -583,6 +593,7 @@ async function loadGtfs(url: string): Promise<{ data: StaticGtfs; signature: str
 				stations,
 				mergedStops,
 				splitStops,
+				splitTrips,
 			},
 			signature,
 		};
@@ -798,6 +809,33 @@ function buildMergedStops(csv: string): Map<string, string> {
 	}
 
 	return merged;
+}
+
+/**
+ * Les courses éclatées et, pour chacune, celles qui la remplacent. La course d'origine peut figurer
+ * parmi elles : le GTFS garde alors son identifiant pour l'une des parts.
+ */
+function buildSplitTrips(csv: string): Map<string, string[]> {
+	const split = new Map<string, string[]>();
+	const rows = parseCsv(csv);
+	const header = rows.next().value;
+	if (!header) return split;
+
+	const sourceCol = header.indexOf("source_trip_id");
+	const destCol = header.indexOf("dest_trip_id");
+	if (sourceCol === -1 || destCol === -1) return split;
+
+	for (const row of rows) {
+		const source = row[sourceCol];
+		const dest = row[destCol];
+		if (!source || !dest) continue;
+
+		const entries = split.get(source);
+		if (entries === undefined) split.set(source, [dest]);
+		else if (!entries.includes(dest)) entries.push(dest);
+	}
+
+	return split;
 }
 
 /** Les arrêts éclatés et, pour chacun, le quai qui le remplace sur chaque ligne et dans chaque sens. */
