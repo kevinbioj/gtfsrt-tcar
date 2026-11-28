@@ -55,6 +55,8 @@ export type TripMeta = {
 	headsign: string;
 	shapeId: string;
 	serviceId: string;
+	/** La voiture qui la porte (« TCAR:01-03 »), telle que `block_id` la nomme ; vide sans elle. */
+	blockId: string;
 };
 
 /**
@@ -843,6 +845,7 @@ function buildTrips(csv: string): {
 	const directionCol = header.indexOf("direction_id");
 	const shapeCol = header.indexOf("shape_id");
 	const serviceCol = header.indexOf("service_id");
+	const blockCol = header.indexOf("block_id");
 	if (routeCol === -1 || directionCol === -1) return { routeDirections: new Map(), tripMeta, serviceTrips };
 
 	// routeId → directionId → set de headsigns
@@ -859,8 +862,9 @@ function buildTrips(csv: string): {
 		const headsign = headsignCol === -1 ? "" : (row[headsignCol] ?? "");
 		const shapeId = shapeCol === -1 ? "" : (row[shapeCol] ?? "");
 		const serviceId = serviceCol === -1 ? "" : (row[serviceCol] ?? "");
+		const blockId = blockCol === -1 ? "" : (row[blockCol] ?? "");
 		if (tripId) {
-			tripMeta.set(tripId, { routeId, directionId, headsign, shapeId, serviceId });
+			tripMeta.set(tripId, { routeId, directionId, headsign, shapeId, serviceId, blockId });
 			if (serviceId) {
 				let trips = serviceTrips.get(serviceId);
 				if (trips === undefined) {

@@ -342,6 +342,8 @@ export function adminRoutes(deps: AdminDependencies): Hono {
 			trips.push({
 				run: trip.run,
 				tripId: trip.tripId,
+				// « TCAR:01-03 » se lit « 01-03 ».
+				vehicle: meta.blockId === "" ? null : meta.blockId.slice(meta.blockId.indexOf(":") + 1),
 				directionId: meta.directionId,
 				origin: stopName(schedule?.[0]?.stopId),
 				destination: stopName(schedule?.at(-1)?.stopId),

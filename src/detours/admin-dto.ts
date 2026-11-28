@@ -441,6 +441,11 @@ export type MissedTripDto = {
 	/** Course et journée de service (« TCAR:9433:20261124 »), ce qui la désigne pour la rétablir. */
 	run: string;
 	tripId: string;
+	/**
+	 * Le numéro de la voiture qui porte la course, ligne et rang (« 01-03 » : la voiture 03 de F1), lu
+	 * dans le `block_id` du GTFS sans le préfixe du réseau ; `null` quand le GTFS n'en donne pas.
+	 */
+	vehicle: string | null;
 	directionId: number;
 	/** Les terminus de départ et d'arrivée, tels que le GTFS les nomme. */
 	origin: string;

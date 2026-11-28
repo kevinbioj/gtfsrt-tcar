@@ -47,6 +47,7 @@ const REASONS: Record<MissedReason, string> = {
  * référence prennent celle de leur contenu le plus long (cf. `useColumnWidths`), le motif ce qui reste.
  */
 const COLUMNS = [
+	{ label: "Voiture", width: "w-20" },
 	{ label: "ID course", width: "w-24" },
 	{ label: "Course", width: "w-(--course-width)" },
 	{ label: "Arrêt de référence", width: "w-(--reference-width)" },
@@ -190,7 +191,7 @@ export function MissedTripsPage() {
 								<Table
 									className="table-fixed"
 									// De quoi laisser au motif une largeur lisible ; en deçà, le tableau défile.
-									style={{ minWidth: "calc(var(--course-width) + var(--reference-width) + var(--spacing) * 170)" }}
+									style={{ minWidth: "calc(var(--course-width) + var(--reference-width) + var(--spacing) * 190)" }}
 								>
 									<TableHeader>
 										<TableRow>
@@ -242,6 +243,8 @@ function MissedTripRow({ trip }: { trip: MissedTripDto }) {
 		// Une course terminée — arrivée théorique passée — se grise : elle n'intéresse plus que l'historique.
 		// Le survol la rend lisible, le temps d'y regarder de près.
 		<TableRow className={cn(trip.finished && "opacity-55 grayscale transition hover:opacity-100 hover:grayscale-0")}>
+			{/* La voiture du `block_id`, « 01-03 » : la voiture 03 de F1. */}
+			<TableCell className="font-mono">{trip.vehicle ?? <span className="text-muted-foreground">—</span>}</TableCell>
 			{/* Le `trip_id` du GTFS, sans le préfixe du réseau : « TCAR:1716 » se lit « 1716 ». */}
 			<TableCell className="font-mono" title={trip.tripId}>
 				{trip.tripId.split(":").at(-1)}
@@ -431,6 +434,7 @@ function useColumnWidths(groups: MissedTripsDto["lines"]): React.CSSProperties {
 const CSV_HEADER = [
 	"Ligne",
 	"Direction",
+	"Voiture",
 	"ID course",
 	"Terminus de départ",
 	"Départ",
@@ -457,6 +461,7 @@ function downloadCsv(groups: MissedTripsDto["lines"]) {
 			direction.trips.map((trip) => [
 				group.line.line,
 				direction.headsigns.join(" / "),
+				trip.vehicle ?? "",
 				trip.tripId.split(":").at(-1) ?? trip.tripId,
 				trip.origin,
 				formatGtfsTime(trip.departure),
