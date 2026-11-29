@@ -408,6 +408,7 @@ export function adminRoutes(deps: AdminDependencies): Hono {
 		const lines = day.lines.map((line) => ({
 			routeId: line.routeId,
 			line: line.name,
+			longName: line.longName,
 			color: line.color ?? NEUTRAL_LINE.color,
 			textColor: line.textColor ?? NEUTRAL_LINE.textColor,
 		}));

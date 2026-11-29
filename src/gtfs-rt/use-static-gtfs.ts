@@ -101,6 +101,11 @@ export type StaticGtfs = {
 	/** routeId → nom commercial de la ligne (`route_short_name`) : « F7 », « Métro ». */
 	routeNames: Map<string, string>;
 	/**
+	 * routeId → nom long de la ligne (`route_long_name`) : « Boulingrin <> Georges Braque / Technopôle ».
+	 * Une ligne qui n'en déclare pas n'y figure pas.
+	 */
+	routeLongNames: Map<string, string>;
+	/**
 	 * routeId → couleurs de la ligne (`route_color`, `route_text_color`), en « #RRGGBB ». Une ligne qui
 	 * n'en déclare pas n'y figure pas.
 	 */
@@ -458,6 +463,7 @@ async function loadGtfs(url: string): Promise<{ data: StaticGtfs; signature: str
 		routePatterns: new Map(),
 		tripPatterns: new Map(),
 		routeNames: new Map(),
+		routeLongNames: new Map(),
 		routeColors: new Map(),
 		routeSortOrders: new Map(),
 		tripStopSequences: new Map(),
@@ -513,7 +519,12 @@ async function loadGtfs(url: string): Promise<{ data: StaticGtfs; signature: str
 			decoder.decode(files["stops.txt"]),
 		);
 		const { routeDirections, tripMeta, serviceTrips } = buildTrips(decoder.decode(files["trips.txt"]));
-		const routeNames = files["routes.txt"] ? buildRouteNames(decoder.decode(files["routes.txt"])) : new Map();
+		const routeNames = files["routes.txt"]
+			? buildRouteNames(decoder.decode(files["routes.txt"]), "route_short_name")
+			: new Map();
+		const routeLongNames = files["routes.txt"]
+			? buildRouteNames(decoder.decode(files["routes.txt"]), "route_long_name")
+			: new Map();
 		const { colors: routeColors, sortOrders: routeSortOrders } = files["routes.txt"]
 			? buildRouteDetails(decoder.decode(files["routes.txt"]))
 			: { colors: new Map(), sortOrders: new Map() };
@@ -575,6 +586,7 @@ async function loadGtfs(url: string): Promise<{ data: StaticGtfs; signature: str
 				routePatterns,
 				tripPatterns,
 				routeNames,
+				routeLongNames,
 				routeColors,
 				routeSortOrders,
 				tripStopSequences,
@@ -740,15 +752,18 @@ function buildRouteDetails(csv: string): { colors: Map<string, RouteColors>; sor
 	return { colors, sortOrders };
 }
 
-/** Le nom commercial de chaque ligne. Une ligne sans `route_short_name` n'y figure pas. */
-function buildRouteNames(csv: string): Map<string, string> {
+/**
+ * Le nom de chaque ligne que porte la colonne demandée : son nom commercial (`route_short_name`) ou son
+ * nom long (`route_long_name`). Une ligne qui laisse la colonne vide n'y figure pas.
+ */
+function buildRouteNames(csv: string, column: "route_short_name" | "route_long_name"): Map<string, string> {
 	const names = new Map<string, string>();
 	const rows = parseCsv(csv);
 	const header = rows.next().value;
 	if (!header) return names;
 
 	const idCol = header.indexOf("route_id");
-	const nameCol = header.indexOf("route_short_name");
+	const nameCol = header.indexOf(column);
 	if (idCol === -1 || nameCol === -1) return names;
 
 	for (const row of rows) {

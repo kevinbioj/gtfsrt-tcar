@@ -3,7 +3,6 @@ import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
 import { HISTORY_LIVE_WINDOW, HISTORY_OBSERVATION_SLACK, HISTORY_WRITE_INTERVAL } from "../config.js";
-import { HOME_NETWORK, networkOf } from "../utils/network.js";
 import { type ServiceDay, type ServiceRun, serviceDays, tripRun } from "./scheduled-trips.js";
 import { type MissedReason, type MissedTrip, type MissedTripSchedule, scheduleOf } from "./use-missed-trips.js";
 import { courseKey, type StaticGtfs } from "./use-static-gtfs.js";
@@ -106,6 +105,10 @@ const MIGRATIONS: readonly string[] = [
 		restored_at INTEGER
 	) STRICT;
 	`,
+	`
+	-- Le nom long de la ligne (route_long_name) : « Boulingrin <> Georges Braque / Technopôle ».
+	ALTER TABLE lines ADD COLUMN long_name TEXT;
+	`,
 ];
 
 /**
@@ -172,6 +175,7 @@ export type HistoryCourse = {
 export type HistoryLine = {
 	routeId: string;
 	name: string;
+	longName: string | null;
 	color: string | null;
 	textColor: string | null;
 	sortOrder: number | null;
@@ -228,6 +232,7 @@ type MissRow = { course_uid: number; reason: MissedReason; detected_at: number; 
 type LineRow = {
 	route_id: string;
 	name: string;
+	long_name: string | null;
 	color: string | null;
 	text_color: string | null;
 	sort_order: number | null;
@@ -235,7 +240,9 @@ type LineRow = {
 
 /**
  * L'historique des voitures : pour chaque journée de service, les courses que le GTFS prévoyait, et ce
- * qu'il en est advenu — réalisées, et par quel véhicule ; supprimées ; restées sans nouvelles.
+ * qu'il en est advenu — réalisées, et par quel véhicule ; supprimées ; restées sans nouvelles. Tout le
+ * réseau y est, TAE et TNI comme TCAR : ce que leurs flux relayés disent moins, l'historique le sait
+ * moins, voilà tout.
  *
  * Il est fait pour durer plus longtemps que le GTFS qui l'a rempli. Une journée s'inscrit telle que le
  * GTFS la prévoit, dès la veille (cf. {@link PLANNED_DAYS}), et une course s'y désigne par sa ligne, son
@@ -269,9 +276,9 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 		),
 		dates: db.prepare("SELECT service_date FROM service_days ORDER BY service_date"),
 		upsertLine: db.prepare(
-			`INSERT INTO lines (route_id, name, color, text_color, sort_order) VALUES (?, ?, ?, ?, ?)
-			 ON CONFLICT (route_id) DO UPDATE SET name = excluded.name, color = excluded.color,
-			 text_color = excluded.text_color, sort_order = excluded.sort_order`,
+			`INSERT INTO lines (route_id, name, long_name, color, text_color, sort_order) VALUES (?, ?, ?, ?, ?, ?)
+			 ON CONFLICT (route_id) DO UPDATE SET name = excluded.name, long_name = excluded.long_name,
+			 color = excluded.color, text_color = excluded.text_color, sort_order = excluded.sort_order`,
 		),
 		upsertStop: db.prepare(
 			"INSERT INTO stops (stop_id, name) VALUES (?, ?) ON CONFLICT (stop_id) DO UPDATE SET name = excluded.name",
@@ -317,7 +324,7 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 			 detected_at = MIN(detected_at, excluded.detected_at), restored_at = excluded.restored_at`,
 		),
 		dayLines: db.prepare(
-			`SELECT l.route_id, l.name, l.color, l.text_color, l.sort_order FROM lines l
+			`SELECT l.route_id, l.name, l.long_name, l.color, l.text_color, l.sort_order FROM lines l
 			 WHERE l.route_id IN (SELECT DISTINCT route_id FROM courses WHERE service_date = ? AND withdrawn_at IS NULL)`,
 		),
 		stopNames: db.prepare(
@@ -398,6 +405,7 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 		statements.upsertLine.run(
 			routeId,
 			gtfs.routeNames.get(routeId) ?? routeId.split(":").at(-1) ?? routeId,
+			gtfs.routeLongNames.get(routeId) ?? null,
 			colors?.color ?? null,
 			colors?.textColor ?? null,
 			gtfs.routeSortOrders.get(routeId) ?? null,
@@ -456,7 +464,6 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 
 		for (const serviceId of day.services) {
 			for (const tripId of gtfs.serviceTrips.get(serviceId) ?? []) {
-				if (networkOf(tripId) !== HOME_NETWORK) continue;
 				const schedule = scheduleOf(gtfs, tripId);
 				if (schedule === undefined) continue;
 				const key = keyOf(schedule);
@@ -533,15 +540,14 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 	/**
 	 * La course de l'historique que désigne une course du GTFS chargé ce jour-là : celle de même clé, et à
 	 * défaut une course ajoutée — la journée inscrite ne la prévoyait pas, elle a pourtant roulé.
-	 * `undefined` pour une course d'un autre réseau, que le GTFS ne décrit pas, ou d'une journée que
-	 * l'historique n'a pas inscrite.
+	 * `undefined` pour une course que le GTFS ne décrit pas, ou d'une journée que l'historique n'a pas
+	 * inscrite.
 	 */
 	const courseOf = (run: ServiceRun): number | undefined => {
 		const cacheKey = tripRun(run.tripId, run.date);
 		const cached = uids.get(cacheKey);
 		if (cached !== undefined) return cached;
 
-		if (networkOf(run.tripId) !== HOME_NETWORK) return undefined;
 		const gtfs = staticGtfs.data;
 		const schedule = scheduleOf(gtfs, run.tripId);
 		if (schedule === undefined) return undefined;
@@ -743,6 +749,7 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 				.map((row) => ({
 					routeId: row.route_id,
 					name: row.name,
+					longName: row.long_name,
 					color: row.color,
 					textColor: row.text_color,
 					sortOrder: row.sort_order,

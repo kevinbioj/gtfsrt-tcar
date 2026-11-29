@@ -536,6 +536,9 @@ export type TimelineCourseDto = {
 	realtimeSeen: boolean;
 };
 
+/** Une ligne de l'historique, avec son nom long (`route_long_name`) ; `null` : le GTFS n'en donnait pas. */
+export type TimelineLineDto = LineDto & { longName: string | null };
+
 /** Une journée de service de l'historique, vue d'une ligne. */
 export type TimelineDto = {
 	/** La journée, « AAAA-MM-JJ ». */
@@ -546,8 +549,8 @@ export type TimelineDto = {
 	now: number;
 	/** Les journées de l'historique, « AAAA-MM-JJ », de la plus ancienne à la plus récente. */
 	dates: string[];
-	/** Les lignes qui ont au moins une course ce jour-là, dans l'ordre du réseau. */
-	lines: LineDto[];
+	/** Les lignes qui ont au moins une course ce jour-là, tous réseaux confondus, dans l'ordre du réseau. */
+	lines: TimelineLineDto[];
 	/** La ligne montrée — celle demandée, à défaut la première ; `null` sans aucune. */
 	routeId: string | null;
 	/** Ses courses, et celles de ses voitures sur d'autres lignes, par départ. */

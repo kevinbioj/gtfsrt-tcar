@@ -780,14 +780,25 @@ async function poll() {
 			missedTrips.observeVehicle({ tripId: trip.tripId, date: trip.startDate }, candidateDays, nowSeconds);
 	}
 	// L'historique les lit au même endroit, et pour la même raison : c'est le véhicule publié qui a
-	// réalisé la course, pas celui que la source lui prête.
+	// réalisé la course, pas celui que la source lui prête. Les réseaux relayés s'y ajoutent tels qu'on
+	// les publie ; leur flux ne nomme pas la journée de service, on la déduit comme pour TCAR (cf.
+	// `resolveServiceRun`).
 	serviceHistory.observeVehicles(
-		[...registry.publishable(nowSeconds).values()].flatMap(({ trip, vehicle, stopId }) => {
-			const vehicleId = vehicle?.id?.split(":").at(-1);
-			return trip?.tripId && trip.startDate && vehicleId
-				? [{ run: { tripId: trip.tripId, date: trip.startDate }, vehicleId, stopId: stopId || null }]
-				: [];
-		}),
+		[
+			...[...registry.publishable(nowSeconds).values()].flatMap(({ trip, vehicle, stopId }) => {
+				const vehicleId = vehicle?.id?.split(":").at(-1);
+				return trip?.tripId && trip.startDate && vehicleId
+					? [{ run: { tripId: trip.tripId, date: trip.startDate }, vehicleId, stopId: stopId || null }]
+					: [];
+			}),
+			...[...relayedNetworks.vehiclePositions(nowSeconds).values()].flatMap(({ trip, vehicle, stopId }) => {
+				const vehicleId = vehicle?.id?.split(":").at(-1);
+				const run = trip?.tripId
+					? resolveServiceRun(staticGtfs.data, candidateDays, trip.tripId, nowSeconds)
+					: undefined;
+				return run !== undefined && vehicleId ? [{ run, vehicleId, stopId: stopId || null }] : [];
+			}),
+		],
 		nowSeconds,
 	);
 
@@ -1001,6 +1012,11 @@ async function pollTripUpdates() {
 		 * écart à l'horaire — la preuve qu'elles roulent (cf. `useMissedTrips`).
 		 */
 		const presentRuns = new Map<string, boolean>();
+		/**
+		 * Les courses des réseaux relayés qui annoncent un écart à l'horaire : elles roulent, et seul
+		 * l'historique des voitures s'en sert — ces réseaux n'ont pas de constat de courses non honorées.
+		 */
+		const relayedDeviations: ServiceRun[] = [];
 		/** L'entité sous laquelle chaque course TCAR des sources sort, pour la supprimer après coup. */
 		const homeEntityIds = new Map<string, string>();
 
@@ -1179,6 +1195,15 @@ async function pollTripUpdates() {
 				);
 			}
 
+			if (
+				network !== HOME_NETWORK &&
+				resolvedTripId &&
+				startDate &&
+				midnight !== undefined &&
+				deviatesFromSchedule(entity.tripUpdate, staticGtfs.data.tripStopSequences.get(resolvedTripId), midnight)
+			)
+				relayedDeviations.push({ tripId: resolvedTripId, date: startDate });
+
 			if (resolvedTripId && startDate) {
 				covered.add(tripRun(resolvedTripId, startDate));
 
@@ -1276,7 +1301,7 @@ async function pollTripUpdates() {
 		// qui annoncent un écart à l'horaire, celles qui manquent, celles qu'une modification annule.
 		serviceHistory.plan(nowSeconds);
 		serviceHistory.observeRealtime(
-			[...presentRuns].flatMap(([run, deviates]) => (deviates ? [splitRun(run)] : [])),
+			[...[...presentRuns].flatMap(([run, deviates]) => (deviates ? [splitRun(run)] : [])), ...relayedDeviations],
 			nowSeconds,
 		);
 		serviceHistory.recordMisses(missedTrips.list());

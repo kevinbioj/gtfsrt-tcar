@@ -1,4 +1,4 @@
-import type { CourseStatus, CourseVehicleDto, LineDto, MissedReason, TimelineCourseDto } from "@dto";
+import type { CourseStatus, CourseVehicleDto, LineDto, MissedReason, TimelineCourseDto, TimelineLineDto } from "@dto";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { cn } from "cn";
 import { ChartGanttIcon, ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
@@ -76,7 +76,11 @@ export function TimelinePage() {
 	const routeId = data?.routeId ?? null;
 	const lines = useMemo(() => new Map((data?.lines ?? []).map((line) => [line.routeId, line])), [data?.lines]);
 	const line = routeId === null ? undefined : lines.get(routeId);
-	const own = (data?.courses ?? []).filter((course) => course.routeId === routeId);
+	// Une course sans numéro de voiture n'a pas de ligne de frise où se ranger : elle ne s'affiche pas,
+	// et ne se compte pas.
+	const placed = useMemo(() => (data?.courses ?? []).filter((course) => course.block !== null), [data?.courses]);
+	const own = placed.filter((course) => course.routeId === routeId);
+	const scheduled = (data?.courses ?? []).filter((course) => course.routeId === routeId).length;
 	const handovers = own.filter((course) => ridersOf(course).length > 1).length;
 	const counts = Object.fromEntries(
 		LEGEND.map((status) => [status, own.filter((course) => course.status === status).length]),
@@ -131,17 +135,15 @@ export function TimelinePage() {
 				<label className="flex min-w-0 items-center gap-2 text-[13px] font-medium text-strong">
 					Ligne
 					<Select value={routeId ?? ""} disabled={lines.size === 0} onValueChange={(value) => set({ line: value })}>
-						<SelectTrigger className="w-56 max-w-full">
+						<SelectTrigger className="w-96 max-w-full">
 							<SelectValue placeholder="Aucune ligne" />
 						</SelectTrigger>
 						<SelectContent>
+							{/* Un seul réseau, dans l'ordre où il présente ses lignes (`route_sort_order`) : l'API les trie ainsi. */}
 							<SelectGroup>
 								{[...lines.values()].map((entry) => (
 									<SelectItem key={entry.routeId} value={entry.routeId}>
-										<span className="flex items-center gap-2">
-											<LineBadge line={entry} />
-											{entry.line}
-										</span>
+										<LineOption line={entry} />
 									</SelectItem>
 								))}
 							</SelectGroup>
@@ -180,14 +182,19 @@ export function TimelinePage() {
 								: "L'historique commence avec le premier relevé du producteur."
 						}
 					/>
-				) : line === undefined || own.length === 0 ? (
+				) : line === undefined ? (
 					<EmptyState title="Aucune course" description="Aucune ligne n'a de course prévue ce jour-là." />
+				) : own.length === 0 ? (
+					<EmptyState
+						title="Aucune voiture"
+						description={`${lineLabel(line)} : ${plural(scheduled, "course")} ce jour-là, mais le GTFS n'en attribue aucune à une voiture.`}
+					/>
 				) : (
 					<SectionCard
 						title={
-							<span className="flex items-center gap-2.5">
+							<span className="flex min-w-0 items-center gap-2.5">
 								<LineBadge line={line} size="lg" />
-								{line.line}
+								<span className="truncate">{lineLabel(line)}</span>
 							</span>
 						}
 						hint={
@@ -199,7 +206,7 @@ export function TimelinePage() {
 					>
 						<Timeline
 							key={`${data.date}|${routeId}`}
-							courses={data.courses}
+							courses={placed}
 							routeId={line.routeId}
 							lines={lines}
 							midnight={data.midnight}
@@ -284,7 +291,7 @@ function Timeline({
 	live: boolean;
 	pxPerMinute: number;
 }) {
-	const rows = useMemo(() => rowsOf(courses, routeId), [courses, routeId]);
+	const rows = useMemo(() => rowsOf(courses), [courses]);
 	// L'heure pleine qui précède le premier départ, et celle qui suit la dernière arrivée.
 	const start = Math.floor(Math.min(...courses.map((course) => course.departure)) / 3600) * 3600;
 	const end = Math.ceil(Math.max(...courses.map((course) => course.arrival)) / 3600) * 3600;
@@ -500,24 +507,19 @@ function CourseDetails({ course, line }: { course: TimelineCourseDto; line: Line
 }
 
 /**
- * Les lignes de la frise : une par voiture, dans l'ordre de leur numéro, puis les courses de la ligne
- * qu'aucune voiture ne porte — autant de lignes « Sans voiture » qu'il en faut pour qu'elles ne se
- * chevauchent pas. Une voiture dont deux courses se chevauchent — le GTFS le permet — les étage.
+ * Les lignes de la frise : une par voiture, dans l'ordre de leur numéro. Une voiture dont deux courses
+ * se chevauchent — le GTFS le permet — les étage. Les courses sans voiture n'y sont pas.
  */
-function rowsOf(courses: TimelineCourseDto[], routeId: string): Row[] {
+function rowsOf(courses: TimelineCourseDto[]): Row[] {
 	const blocks = new Map<string, TimelineCourseDto[]>();
-	const loose: TimelineCourseDto[] = [];
 	for (const course of courses) {
-		if (course.block === null) {
-			if (course.routeId === routeId) loose.push(course);
-			continue;
-		}
+		if (course.block === null) continue;
 		const list = blocks.get(course.block) ?? [];
 		list.push(course);
 		blocks.set(course.block, list);
 	}
 
-	const rows: Row[] = [...blocks]
+	return [...blocks]
 		.sort(([a], [b]) => a.localeCompare(b, "fr", { numeric: true }))
 		.map(([block, list]) => {
 			// Les véhicules qui ont roulé sur la voiture, dans l'ordre où ils l'ont prise : celui qui en relaie
@@ -531,17 +533,21 @@ function rowsOf(courses: TimelineCourseDto[], routeId: string): Row[] {
 			];
 			return { key: block, label: block, hint: vehicles.length > 0 ? vehicles.join(" · ") : null, lanes: pack(list) };
 		});
+}
 
-	const looseLanes = pack(loose);
-	for (const [index, lane] of looseLanes.entries()) {
-		rows.push({
-			key: `loose-${index}`,
-			label: "Sans voiture",
-			hint: looseLanes.length > 1 ? `${index + 1}/${looseLanes.length}` : null,
-			lanes: [lane],
-		});
-	}
-	return rows;
+/** Une ligne et son nom long : « F7 - Hôtel de Ville de Sotteville <> Campulley ». */
+function lineLabel(line: TimelineLineDto): string {
+	return line.longName === null ? line.line : `${line.line} - ${line.longName}`;
+}
+
+/** Une ligne dans le sélecteur : son cartouche, son numéro et son nom long. */
+function LineOption({ line }: { line: TimelineLineDto }) {
+	return (
+		<span className="flex min-w-0 items-center gap-2">
+			<LineBadge line={line} />
+			<span className="truncate">{lineLabel(line)}</span>
+		</span>
+	);
 }
 
 /** Les véhicules qui ont porté la course une fois partie, dans l'ordre où ils l'ont prise. */
