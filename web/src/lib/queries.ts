@@ -2,6 +2,7 @@ import type {
 	AlertDto,
 	AlertInputDto,
 	AllStopsDto,
+	CourseDetailDto,
 	DepartureDayDto,
 	LabelAssignmentDto,
 	LabelDto,
@@ -41,6 +42,7 @@ export const keys = {
 	allStops: ["stops", "all"] as const,
 	missedTrips: ["missed-trips"] as const,
 	timeline: (date: string | null, routeId: string | null) => ["timeline", date ?? "", routeId ?? ""] as const,
+	course: (courseId: number) => ["timeline", "course", courseId] as const,
 };
 
 export function useStatus() {
@@ -174,6 +176,20 @@ export function useTimeline(date: string | null, routeId: string | null, live: b
 		},
 		refetchInterval: live ? 30_000 : false,
 		placeholderData: keepPreviousData,
+	});
+}
+
+/**
+ * Une course de l'historique dans le détail (`null` : aucune). Celle d'une journée en cours se relit au
+ * fil des relevés, comme la frise : ses passages s'allongent.
+ */
+export function useCourseDetail(courseId: number | null, live: boolean) {
+	return useQuery({
+		queryKey: keys.course(courseId ?? 0),
+		queryFn: () => api<CourseDetailDto>(`/timeline/courses/${courseId}`),
+		enabled: courseId !== null,
+		refetchInterval: live ? 30_000 : false,
+		retry: false,
 	});
 }
 

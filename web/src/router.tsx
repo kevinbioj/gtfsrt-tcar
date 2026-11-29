@@ -173,11 +173,14 @@ export const timelineRoute = createRoute({
 		line?: string;
 		/** L'échelle de la frise, de 0 (serrée) à 2 (large) ; 1 par défaut. */
 		zoom?: number;
+		/** La course ouverte dans sa fenêtre, par son identifiant dans l'historique. */
+		course?: number;
 	} =>
 		defined({
 			date: typeof search.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(search.date) ? search.date : undefined,
 			line: text(search.line),
 			zoom: zoomOf(integer(search.zoom)),
+			course: integer(search.course),
 		}),
 	component: TimelinePage,
 });

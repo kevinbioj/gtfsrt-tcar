@@ -1,4 +1,4 @@
-import type { CourseStatus, CourseVehicleDto, LineDto, MissedReason, TimelineCourseDto, TimelineLineDto } from "@dto";
+import type { CourseStatus, CourseVehicleDto, LineDto, TimelineCourseDto, TimelineLineDto } from "@dto";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { cn } from "cn";
 import { ChartGanttIcon, ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
@@ -14,8 +14,11 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { formatClock, formatGtfsTime, formatSeconds, plural } from "@/lib/format";
+import { formatGtfsTime, formatSeconds, plural } from "@/lib/format";
 import { useTimeline } from "@/lib/queries";
+
+import { CourseDialog } from "./course-dialog";
+import { lineLabel, ridersOf, STATUSES, vehicleSummary } from "./labels";
 
 /** Les échelles de la frise, en pixels par minute. */
 export const ZOOMS = [
@@ -24,27 +27,8 @@ export const ZOOMS = [
 	{ label: "Large", pxPerMinute: 6 },
 ] as const;
 
-/** Ce que dit chaque état d'une course, et comment sa case se peint. */
-const STATUSES: Record<CourseStatus, { label: string; box: string; style?: React.CSSProperties }> = {
-	done: { label: "Réalisée", box: "border-success bg-success text-white" },
-	running: { label: "En cours", box: "border-info-dot bg-info-dot text-white ring-2 ring-info-dot/35" },
-	planned: { label: "À réaliser", box: "border-dashed border-neutral-dot bg-card text-strong" },
-	cancelled: { label: "Supprimée", box: "border-destructive bg-destructive text-white" },
-	// Hachurée : on ne sait pas, ce n'est ni bien ni mal.
-	unobserved: {
-		label: "Sans donnée",
-		box: "border-neutral-dot/60 bg-neutral text-neutral-foreground",
-		style: { backgroundImage: "repeating-linear-gradient(135deg, transparent 0 4px, rgb(0 0 0 / 0.07) 4px 8px)" },
-	},
-};
-
 /** L'ordre de la légende : ce qui a roulé, ce qui roule, ce qui roulera, ce qui n'a pas roulé. */
 const LEGEND: CourseStatus[] = ["done", "running", "planned", "cancelled", "unobserved"];
-
-const REASONS: Record<MissedReason, string> = {
-	absent: "aucun trip update",
-	ghost: "trip update retard=0 + pas de véhicule rattaché",
-};
 
 /** La colonne des voitures, en pixels. */
 const LABEL_WIDTH = 120;
@@ -55,7 +39,7 @@ const BOX_HEIGHT = 24;
 const LABELLED_WIDTH = 30;
 
 /** Une ligne de la frise : une voiture, et ses courses sur autant de voies qu'il en faut pour qu'aucune ne se chevauche. */
-type Row = { key: string; label: string; hint: string | null; lanes: TimelineCourseDto[][] };
+type Row = { key: string; label: string; lanes: TimelineCourseDto[][] };
 
 /**
  * L'historique des voitures, ligne par ligne : une ligne de frise par voiture, une case par course, à
@@ -213,10 +197,13 @@ export function TimelinePage() {
 							nowOffset={data.now - data.midnight}
 							live={live}
 							pxPerMinute={zoom.pxPerMinute}
+							onOpen={(courseId) => set({ course: courseId })}
 						/>
 					</SectionCard>
 				)}
 			</div>
+
+			<CourseDialog courseId={search.course ?? null} live={live} onClose={() => set({ course: undefined })} />
 		</>
 	);
 }
@@ -280,6 +267,7 @@ function Timeline({
 	nowOffset,
 	live,
 	pxPerMinute,
+	onOpen,
 }: {
 	courses: TimelineCourseDto[];
 	routeId: string;
@@ -290,6 +278,8 @@ function Timeline({
 	nowOffset: number;
 	live: boolean;
 	pxPerMinute: number;
+	/** Ouvre une course dans sa fenêtre. */
+	onOpen: (courseId: number) => void;
 }) {
 	const rows = useMemo(() => rowsOf(courses), [courses]);
 	// L'heure pleine qui précède le premier départ, et celle qui suit la dernière arrivée.
@@ -344,11 +334,6 @@ function Timeline({
 							style={{ width: LABEL_WIDTH }}
 						>
 							<span className="truncate font-mono text-[13px] font-semibold">{row.label}</span>
-							{row.hint === null ? null : (
-								<span className="truncate font-mono text-[11px] text-muted-foreground" title={row.hint}>
-									{row.hint}
-								</span>
-							)}
 						</div>
 						<div
 							className="relative"
@@ -369,6 +354,7 @@ function Timeline({
 										left={x(course.departure)}
 										width={Math.max(4, x(course.arrival) - x(course.departure) - 2)}
 										top={index * LANE_HEIGHT + (LANE_HEIGHT - BOX_HEIGHT) / 2}
+										onOpen={() => onOpen(course.courseId)}
 									/>
 								)),
 							)}
@@ -388,7 +374,10 @@ function Timeline({
 	);
 }
 
-/** Une course sur la frise : son véhicule, à défaut son heure de départ, et tout le reste au survol. */
+/**
+ * Une course sur la frise : son véhicule, à défaut son heure de départ. Le survol en dit l'essentiel, un
+ * clic ouvre sa fenêtre.
+ */
 function CourseBox({
 	course,
 	line,
@@ -397,6 +386,7 @@ function CourseBox({
 	left,
 	width,
 	top,
+	onOpen,
 }: {
 	course: TimelineCourseDto;
 	line: LineDto | undefined;
@@ -406,6 +396,7 @@ function CourseBox({
 	left: number;
 	width: number;
 	top: number;
+	onOpen: () => void;
 }) {
 	const status = STATUSES[course.status];
 	const label = foreign ? (line?.line ?? "?") : (course.vehicle ?? formatGtfsTime(course.departure));
@@ -418,9 +409,10 @@ function CourseBox({
 			<TooltipTrigger asChild>
 				<button
 					type="button"
+					onClick={onOpen}
 					aria-label={`${formatGtfsTime(course.departure)} ${course.origin} → ${course.destination}, ${status.label.toLowerCase()}${riders.length > 1 ? `, relève ${riders.map((rider) => rider.vehicleId).join(" puis ")}` : course.vehicle ? `, véhicule ${course.vehicle}` : ""}`}
 					className={cn(
-						"absolute flex items-center justify-center overflow-hidden rounded-[4px] border px-1 font-mono text-[11px] font-semibold whitespace-nowrap",
+						"absolute flex cursor-pointer items-center justify-center overflow-hidden rounded-[4px] border px-1 font-mono text-[11px] font-semibold whitespace-nowrap",
 						"outline-none hover:z-[6] hover:brightness-95 focus-visible:z-[6] focus-visible:ring-3 focus-visible:ring-ring/50",
 						status.box,
 						foreign && "opacity-45",
@@ -446,64 +438,24 @@ function CourseBox({
 				</button>
 			</TooltipTrigger>
 			<TooltipContent side="top" className="pointer-events-none max-w-sm flex-col items-start gap-1 py-2 text-left">
-				<CourseDetails course={course} line={line} />
+				<CourseSummary course={course} />
 			</TooltipContent>
 		</Tooltip>
 	);
 }
 
-/** Ce que l'historique sait d'une course, tel que le survol le montre. */
-function CourseDetails({ course, line }: { course: TimelineCourseDto; line: LineDto | undefined }) {
-	const { cancellation } = course;
-	const riders = ridersOf(course);
+/** L'essentiel d'une course, tel que le survol le montre : le trajet, son statut, son véhicule. */
+function CourseSummary({ course }: { course: TimelineCourseDto }) {
 	return (
 		<>
 			<span className="font-semibold">
-				{line?.line ?? course.routeId} · {STATUSES[course.status].label}
-				{course.vehicle === null
-					? null
-					: ` · ${course.status === "planned" ? "annoncé" : "véhicule"} ${course.vehicle}`}
-			</span>
-			<span>
-				<span className="font-mono">{formatGtfsTime(course.departure)}</span> {course.origin} →{" "}
+				{course.origin} <span className="font-mono">{formatGtfsTime(course.departure)}</span> →{" "}
 				<span className="font-mono">{formatGtfsTime(course.arrival)}</span> {course.destination}
 			</span>
-			<span className="opacity-75">
-				Voiture {course.block ?? "—"} · course {course.tripId.split(":").at(-1)}
+			<span>Statut : {STATUSES[course.status].label}</span>
+			<span>
+				Véhicule : <span className="font-mono">{vehicleSummary(course)}</span>
 			</span>
-			{riders.length > 1 ? (
-				<span className="font-semibold">Relève : {riders.map((rider) => rider.vehicleId).join(" → ")}</span>
-			) : null}
-			{course.vehicles.length > 0 ? (
-				<span className="flex flex-col opacity-85">
-					{course.vehicles.map((vehicle) => (
-						<span key={vehicle.vehicleId}>
-							<span className="font-mono font-semibold">{vehicle.vehicleId}</span> ·{" "}
-							{vehicle.rode ? (
-								<>
-									<span className="font-mono">{formatClock(vehicle.firstSeenAt).slice(0, 5)}</span>{" "}
-									{vehicle.firstStop ?? "?"} →{" "}
-									<span className="font-mono">{formatClock(vehicle.lastSeenAt).slice(0, 5)}</span>{" "}
-									{vehicle.lastStop ?? "?"}
-								</>
-							) : (
-								`au terminus jusqu'à ${formatClock(vehicle.lastSeenAt).slice(0, 5)}${riders.length > 0 ? ", remplacé avant le départ" : ""}`
-							)}
-						</span>
-					))}
-				</span>
-			) : course.realtimeSeen ? (
-				<span className="opacity-75">Temps réel reçu, sans véhicule rattaché.</span>
-			) : null}
-			{cancellation === null ? null : cancellation.cause === "modification" ? (
-				<span>Annulée par une modification.</span>
-			) : (
-				<span>
-					Constatée non honorée à {formatClock(cancellation.detectedAt).slice(0, 5)} ({REASONS[cancellation.reason]})
-					{cancellation.restoredAt === null ? "" : `, rétablie à ${formatClock(cancellation.restoredAt).slice(0, 5)}`}
-					{course.status === "done" || course.status === "running" ? ", puis vue rouler" : ""}.
-				</span>
-			)}
 		</>
 	);
 }
@@ -523,23 +475,7 @@ function rowsOf(courses: TimelineCourseDto[]): Row[] {
 
 	return [...blocks]
 		.sort(([a], [b]) => a.localeCompare(b, "fr", { numeric: true }))
-		.map(([block, list]) => {
-			// Les véhicules qui ont roulé sur la voiture, dans l'ordre où ils l'ont prise : celui qui en relaie
-			// un autre tombé en rade vient après lui.
-			const vehicles = [
-				...new Set(
-					[...list]
-						.sort((a, b) => a.departure - b.departure)
-						.flatMap((course) => ridersOf(course).map((rider) => rider.vehicleId)),
-				),
-			];
-			return { key: block, label: block, hint: vehicles.length > 0 ? vehicles.join(" · ") : null, lanes: pack(list) };
-		});
-}
-
-/** Une ligne et son nom long : « F7 - Hôtel de Ville de Sotteville <> Campulley ». */
-function lineLabel(line: TimelineLineDto): string {
-	return line.longName === null ? line.line : `${line.line} - ${line.longName}`;
+		.map(([block, list]) => ({ key: block, label: block, lanes: pack(list) }));
 }
 
 /** Une ligne dans le sélecteur : son cartouche, son numéro et son nom long. */
@@ -550,11 +486,6 @@ function LineOption({ line }: { line: TimelineLineDto }) {
 			<span className="truncate">{lineLabel(line)}</span>
 		</span>
 	);
-}
-
-/** Les véhicules qui ont porté la course une fois partie, dans l'ordre où ils l'ont prise. */
-function ridersOf(course: TimelineCourseDto): CourseVehicleDto[] {
-	return course.vehicles.filter((vehicle) => vehicle.rode);
 }
 
 /**

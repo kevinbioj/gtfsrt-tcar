@@ -2,7 +2,13 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
-import { HISTORY_LIVE_WINDOW, HISTORY_OBSERVATION_SLACK, HISTORY_WRITE_INTERVAL } from "../config.js";
+import {
+	HISTORY_LIVE_WINDOW,
+	HISTORY_OBSERVATION_SLACK,
+	HISTORY_PASSAGE_GAP,
+	HISTORY_PASSAGE_JUMP,
+	HISTORY_WRITE_INTERVAL,
+} from "../config.js";
 import { type ServiceDay, type ServiceRun, serviceDays, tripRun } from "./scheduled-trips.js";
 import { type MissedReason, type MissedTrip, type MissedTripSchedule, scheduleOf } from "./use-missed-trips.js";
 import { courseKey, type StaticGtfs } from "./use-static-gtfs.js";
@@ -109,6 +115,22 @@ const MIGRATIONS: readonly string[] = [
 	-- Le nom long de la ligne (route_long_name) : « Boulingrin <> Georges Braque / Technopôle ».
 	ALTER TABLE lines ADD COLUMN long_name TEXT;
 	`,
+	`
+	-- Les passages réels d'un véhicule aux arrêts d'une course, à comparer à l'horaire théorique — celui
+	-- du GTFS au moment du passage, recopié ici : un GTFS rechargé depuis n'y change rien.
+	CREATE TABLE course_passages (
+		course_uid    INTEGER NOT NULL REFERENCES courses (course_uid),
+		vehicle_id    TEXT    NOT NULL,
+		stop_sequence INTEGER NOT NULL,
+		stop_id       TEXT    NOT NULL,
+		-- Secondes depuis le minuit de la journée de service ; NULL : le GTFS n'en donnait pas.
+		scheduled     INTEGER,
+		-- Secondes epoch : l'arrivée à l'arrêt où il s'est arrêté, le départ de son premier arrêt, et pour
+		-- un arrêt franchi sans s'arrêter, le relevé qui le trouve au-delà.
+		passed_at     INTEGER NOT NULL,
+		PRIMARY KEY (course_uid, vehicle_id, stop_sequence)
+	) STRICT, WITHOUT ROWID;
+	`,
 ];
 
 /**
@@ -140,6 +162,27 @@ export type CourseVehicle = {
 	 * tombé en rade avant le départ, que remplace celui qui l'a réalisée.
 	 */
 	rode: boolean;
+};
+
+/** Le passage réel d'un véhicule à un arrêt, et l'heure théorique de l'arrêt. */
+export type CoursePassage = {
+	stopSequence: number;
+	/** Le nom de l'arrêt — à défaut, son code. */
+	stop: string;
+	/** Secondes depuis le minuit de la journée de service ; `null` : le GTFS n'en donnait pas. */
+	scheduled: number | null;
+	/** Secondes epoch. */
+	passedAt: number;
+};
+
+/** Une course de l'historique dans le détail : sa ligne, sa journée, et les passages de chaque véhicule. */
+export type HistoryCourseDetail = {
+	date: string;
+	midnight: number;
+	line: HistoryLine;
+	course: HistoryCourse;
+	/** Véhicule → ses passages, par rang d'arrêt. */
+	passages: Map<string, CoursePassage[]>;
 };
 
 export type CourseCancellation =
@@ -228,6 +271,13 @@ type VehicleRow = {
 	first_stop_id: string | null;
 	last_stop_id: string | null;
 };
+type PassageRow = {
+	vehicle_id: string;
+	stop_sequence: number;
+	stop_id: string;
+	scheduled: number | null;
+	passed_at: number;
+};
 type MissRow = { course_uid: number; reason: MissedReason; detected_at: number; restored_at: number | null };
 type LineRow = {
 	route_id: string;
@@ -315,6 +365,35 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 			 first_stop_id = COALESCE(first_stop_id, excluded.first_stop_id),
 			 last_stop_id = COALESCE(excluded.last_stop_id, last_stop_id)`,
 		),
+		insertPassage: db.prepare(
+			`INSERT INTO course_passages (course_uid, vehicle_id, stop_sequence, stop_id, scheduled, passed_at)
+			 VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+		),
+		courseById: db.prepare(
+			`SELECT c.course_uid, c.trip_id, c.route_id, c.direction_id, c.block_id, c.origin_stop_id,
+			 c.destination_stop_id, c.departure, c.arrival, c.cancelled, c.realtime_from, c.service_date, d.midnight
+			 FROM courses c JOIN service_days d USING (service_date) WHERE c.course_uid = ?`,
+		),
+		courseVehicles: db.prepare(
+			`SELECT course_uid, vehicle_id, first_seen_at, last_seen_at, first_stop_id, last_stop_id
+			 FROM course_vehicles WHERE course_uid = ?`,
+		),
+		courseMiss: db.prepare(
+			"SELECT course_uid, reason, detected_at, restored_at FROM course_misses WHERE course_uid = ?",
+		),
+		coursePassages: db.prepare(
+			`SELECT vehicle_id, stop_sequence, stop_id, scheduled, passed_at FROM course_passages
+			 WHERE course_uid = ? ORDER BY vehicle_id, stop_sequence`,
+		),
+		courseStopNames: db.prepare(
+			`SELECT stop_id, name FROM stops WHERE stop_id IN (
+			 SELECT origin_stop_id FROM courses WHERE course_uid = ?1
+			 UNION SELECT destination_stop_id FROM courses WHERE course_uid = ?1
+			 UNION SELECT first_stop_id FROM course_vehicles WHERE course_uid = ?1
+			 UNION SELECT last_stop_id FROM course_vehicles WHERE course_uid = ?1
+			 UNION SELECT stop_id FROM course_passages WHERE course_uid = ?1)`,
+		),
+		line: db.prepare("SELECT route_id, name, long_name, color, text_color, sort_order FROM lines WHERE route_id = ?"),
 		setRealtime: db.prepare(
 			"UPDATE courses SET realtime_from = COALESCE(realtime_from, ?), realtime_to = ? WHERE course_uid = ?",
 		),
@@ -376,6 +455,11 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 	 * relevé. Deux à la fois le temps d'une relève, le véhicule en rade étant encore publié.
 	 */
 	const live = new Map<number, Map<string, { since: number; at: number }>>();
+	/**
+	 * « course|véhicule » → le rang de l'arrêt le plus avancé où on l'a situé, s'il y était arrêté, l'instant
+	 * de sa position et celui du relevé : c'est de là qu'on date les arrêts qu'il franchit au relevé suivant.
+	 */
+	const tracks = new Map<string, { sequence: number; stopped: boolean; at: number; seenAt: number }>();
 	/** Course → le dernier relevé où elle annonçait un écart à l'horaire. */
 	const liveRealtime = new Map<number, number>();
 	/** Course → ce qui est écrit de son constat de non-honneur, pour ne réécrire que ce qui change. */
@@ -531,7 +615,9 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 		activeDates = dates;
 
 		const keeps = (uid: number) => active.has(uid);
-		for (const key of vehicleWrites.keys()) if (!keeps(Number(key.split("|")[0]))) vehicleWrites.delete(key);
+		for (const map of [vehicleWrites, tracks]) {
+			for (const key of map.keys()) if (!keeps(Number(key.split("|")[0]))) map.delete(key);
+		}
 		for (const map of [realtimeWrites, live, liveRealtime, missWrites]) {
 			for (const uid of map.keys()) if (!keeps(uid)) map.delete(uid);
 		}
@@ -602,6 +688,155 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 		return course.uid;
 	};
 
+	/**
+	 * Date les arrêts de la course que le véhicule a franchis depuis le relevé précédent : ceux qui
+	 * précèdent l'arrêt où on le situe maintenant, et celui-ci s'il y est arrêté — à l'instant de sa
+	 * position, et non à celui du flux. Un arrêt où il était arrêté se date ainsi à son arrivée, et celui
+	 * qu'il quitte, à son départ ; son premier arrêt ne se date qu'au départ, et non à son arrivée au
+	 * terminus, où il patiente.
+	 *
+	 * Rien ne se date sans suivi continu : au premier relevé — le véhicule qui reprend une course en cours
+	 * n'a pas franchi les arrêts d'avant —, ni quand on l'a perdu de vue plus de {@link HISTORY_PASSAGE_GAP}.
+	 * Le départ d'un arrêt où il était arrêté se date toujours, si longtemps qu'il y soit resté : sa position
+	 * n'avance pas pendant qu'il patiente. Plusieurs arrêts franchis d'un coup, eux, ne se datent que si sa
+	 * position avançait encore — le SAE fige des véhicules qui roulent, et la reprise les daterait tous de
+	 * l'instant où il les relâche —, et pas plus de {@link HISTORY_PASSAGE_JUMP} à la fois. Un passage déjà
+	 * daté ne se redate pas.
+	 */
+	const recordPassages = (gtfs: StaticGtfs, uid: number, observation: VehicleObservation, nowSeconds: number) => {
+		const { run, vehicleId, stopSequence, stoppedAt } = observation;
+		const stops = gtfs.tripStopSequences.get(run.tripId);
+		if (stopSequence === null || stops === undefined) return;
+
+		const at = Math.min(observation.timestamp ?? nowSeconds, nowSeconds);
+		const key = `${uid}|${vehicleId}`;
+		const track = tracks.get(key);
+		tracks.set(key, {
+			sequence: Math.max(track?.sequence ?? stopSequence, stopSequence),
+			stopped: stoppedAt || (track?.stopped === true && track.sequence === stopSequence),
+			at,
+			seenAt: nowSeconds,
+		});
+
+		const crossed =
+			track !== undefined && nowSeconds - track.seenAt <= HISTORY_PASSAGE_GAP
+				? stops.filter((stop) => stop.stopSequence >= track.sequence && stop.stopSequence < stopSequence)
+				: [];
+		const leftDwell = track?.stopped === true && crossed.length === 1 && crossed[0]?.stopSequence === track.sequence;
+		const dated =
+			leftDwell ||
+			(track !== undefined && at - track.at <= HISTORY_PASSAGE_GAP && crossed.length <= HISTORY_PASSAGE_JUMP)
+				? crossed
+				: [];
+		const first = stops[0]?.stopSequence;
+		const reached =
+			stoppedAt && stopSequence !== first ? stops.filter((stop) => stop.stopSequence === stopSequence) : [];
+		for (const stop of [...dated, ...reached]) {
+			statements.insertPassage.run(
+				uid,
+				vehicleId,
+				stop.stopSequence,
+				stop.stopId,
+				Number.isFinite(stop.arrival) ? stop.arrival : null,
+				at,
+			);
+			recordStop(gtfs, stop.stopId);
+		}
+	};
+
+	/** Ce que la course est devenue, d'après ce que l'historique en sait (cf. {@link CourseStatus}). */
+	const describe = (
+		row: CourseRow,
+		midnight: number,
+		seen: readonly VehicleRow[],
+		miss: MissRow | undefined,
+		names: ReadonlyMap<string, string>,
+		nowSeconds: number,
+	): HistoryCourse => {
+		const departsAt = midnight + row.departure;
+		const arrivesAt = midnight + row.arrival;
+		const cancellation: CourseCancellation | null =
+			row.cancelled === 1
+				? { cause: "modification" }
+				: miss !== undefined
+					? { cause: "missed", reason: miss.reason, detectedAt: miss.detected_at, restoredAt: miss.restored_at }
+					: null;
+
+		// Dans l'ordre où ils l'ont prise une fois partie : un véhicule qui en relaie un autre tombé en
+		// rade vient après lui. Ceux qui ne l'ont qu'attendue à son terminus passent devant.
+		const stopName = (stopId: string | null) => (stopId === null ? null : (names.get(stopId) ?? stopId));
+		const legs = seen
+			.map(
+				(vehicle): CourseVehicle => ({
+					vehicleId: vehicle.vehicle_id,
+					firstSeenAt: vehicle.first_seen_at,
+					lastSeenAt: vehicle.last_seen_at,
+					firstStop: stopName(vehicle.first_stop_id),
+					lastStop: stopName(vehicle.last_stop_id),
+					rode: vehicle.last_seen_at >= departsAt,
+				}),
+			)
+			.sort(
+				(a, b) =>
+					Number(a.rode) - Number(b.rode) ||
+					Math.max(a.firstSeenAt, departsAt) - Math.max(b.firstSeenAt, departsAt) ||
+					a.lastSeenAt - b.lastSeenAt,
+			);
+		const rode = legs.filter((vehicle) => vehicle.rode);
+
+		// Celui qu'on voit sur la course en ce moment ; deux le temps d'une relève, et c'est alors celui
+		// qui vient d'arriver qui la porte — l'autre est en rade.
+		const liveVehicle = [...(live.get(row.course_uid) ?? [])]
+			.filter(([, presence]) => nowSeconds - presence.at <= HISTORY_LIVE_WINDOW)
+			.sort(([, a], [, b]) => b.since - a.since)[0]?.[0];
+		// Le SAE publie encore un moment, avec leur retard, des courses arrivées : un écart à l'horaire ne
+		// dit qu'une course roule en ce moment que jusqu'à son arrivée théorique. Au-delà, seul un
+		// véhicule qui la porte encore le dit.
+		const realtimeAt = liveRealtime.get(row.course_uid);
+		const liveRealtimeSeen =
+			realtimeAt !== undefined && nowSeconds - realtimeAt <= HISTORY_LIVE_WINDOW * 2 && nowSeconds < arrivesAt;
+		const departed = departsAt <= nowSeconds;
+		const realtimeSeen = row.realtime_from !== null;
+
+		let status: CourseStatus;
+		let vehicleId: string | null = null;
+		if (departed && (liveVehicle !== undefined || liveRealtimeSeen)) {
+			status = "running";
+			vehicleId = liveVehicle ?? rode.at(-1)?.vehicleId ?? null;
+		} else if (rode.length > 0 || realtimeSeen) {
+			// Vue rouler mais plus en ce moment : réalisée une fois l'heure d'arrivée passée ; en cours
+			// d'ici là — le SAE perd des véhicules qui roulent bel et bien.
+			status = nowSeconds < arrivesAt ? "running" : "done";
+			// Celui qui l'a menée à son terme.
+			vehicleId = rode.at(-1)?.vehicleId ?? null;
+		} else if (cancellation !== null && (cancellation.cause === "modification" || cancellation.restoredAt === null)) {
+			status = "cancelled";
+		} else if (nowSeconds < arrivesAt) {
+			status = "planned";
+			// Le véhicule qui l'attend à son terminus, s'il y en a un.
+			vehicleId = liveVehicle ?? [...legs].sort((a, b) => b.lastSeenAt - a.lastSeenAt)[0]?.vehicleId ?? null;
+		} else {
+			status = "unobserved";
+		}
+
+		return {
+			courseId: row.course_uid,
+			tripId: row.trip_id,
+			routeId: row.route_id,
+			directionId: row.direction_id,
+			blockId: row.block_id,
+			origin: names.get(row.origin_stop_id) ?? row.origin_stop_id,
+			destination: names.get(row.destination_stop_id) ?? row.destination_stop_id,
+			departure: row.departure,
+			arrival: row.arrival,
+			status,
+			vehicleId,
+			vehicles: legs,
+			cancellation,
+			realtimeSeen,
+		};
+	};
+
 	return {
 		/**
 		 * Inscrit les journées tenues prévues (cf. {@link PLANNED_DAYS}) que le GTFS chargé n'a pas encore
@@ -639,45 +874,46 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 		 * et celui qui reprend la course y paraît à son tour : chacun garde d'où à où il l'a portée. Le
 		 * dernier relevé s'écrit donc à chaque arrêt, et pas seulement toutes les
 		 * {@link HISTORY_WRITE_INTERVAL} : c'est là que se lit l'endroit de la relève.
+		 *
+		 * Chaque arrêt franchi se date, pour comparer le réel au théorique (cf. {@link recordPassages}).
 		 */
-		observeVehicles: write(
-			"vehicle observation",
-			(observations: readonly { run: ServiceRun; vehicleId: string; stopId: string | null }[], nowSeconds: number) => {
-				const gtfs = staticGtfs.data;
-				for (const { run, vehicleId, stopId } of observations) {
-					const uid = courseOf(run);
-					const course = uid === undefined ? undefined : active.get(uid);
-					if (uid === undefined || course === undefined) continue;
+		observeVehicles: write("vehicle observation", (observations: readonly VehicleObservation[], nowSeconds: number) => {
+			const gtfs = staticGtfs.data;
+			for (const observation of observations) {
+				const { run, vehicleId, stopId } = observation;
+				const uid = courseOf(run);
+				const course = uid === undefined ? undefined : active.get(uid);
+				if (uid === undefined || course === undefined) continue;
 
-					const departsAt = course.midnight + course.departure;
-					const arrivesAt = course.midnight + course.arrival;
-					if (nowSeconds < departsAt - HISTORY_OBSERVATION_SLACK || nowSeconds > arrivesAt + HISTORY_OBSERVATION_SLACK)
-						continue;
+				const departsAt = course.midnight + course.departure;
+				const arrivesAt = course.midnight + course.arrival;
+				if (nowSeconds < departsAt - HISTORY_OBSERVATION_SLACK || nowSeconds > arrivesAt + HISTORY_OBSERVATION_SLACK)
+					continue;
 
-					// Revu après plus d'une fenêtre d'absence, il repart d'une nouvelle présence : c'est ce qui
-					// départage, pendant une relève, celui qui arrive de celui qui reste en rade.
-					const onCourse = live.get(uid) ?? new Map<string, { since: number; at: number }>();
-					const previous = onCourse.get(vehicleId);
-					const since =
-						previous !== undefined && nowSeconds - previous.at <= HISTORY_LIVE_WINDOW ? previous.since : nowSeconds;
-					onCourse.set(vehicleId, { since, at: nowSeconds });
-					live.set(uid, onCourse);
+				// Revu après plus d'une fenêtre d'absence, il repart d'une nouvelle présence : c'est ce qui
+				// départage, pendant une relève, celui qui arrive de celui qui reste en rade.
+				const onCourse = live.get(uid) ?? new Map<string, { since: number; at: number }>();
+				const previous = onCourse.get(vehicleId);
+				const since =
+					previous !== undefined && nowSeconds - previous.at <= HISTORY_LIVE_WINDOW ? previous.since : nowSeconds;
+				onCourse.set(vehicleId, { since, at: nowSeconds });
+				live.set(uid, onCourse);
 
-					const key = `${uid}|${vehicleId}`;
-					const written = vehicleWrites.get(key);
-					if (
-						written !== undefined &&
-						written.stopId === stopId &&
-						nowSeconds - written.at < HISTORY_WRITE_INTERVAL &&
-						!(written.at < departsAt && nowSeconds >= departsAt)
-					)
-						continue;
-					statements.upsertVehicle.run(uid, vehicleId, nowSeconds, stopId);
-					if (stopId !== null && stopId !== written?.stopId) recordStop(gtfs, stopId);
-					vehicleWrites.set(key, { at: nowSeconds, stopId });
-				}
-			},
-		),
+				const key = `${uid}|${vehicleId}`;
+				const written = vehicleWrites.get(key);
+				recordPassages(gtfs, uid, observation, nowSeconds);
+				if (
+					written !== undefined &&
+					written.stopId === stopId &&
+					nowSeconds - written.at < HISTORY_WRITE_INTERVAL &&
+					!(written.at < departsAt && nowSeconds >= departsAt)
+				)
+					continue;
+				statements.upsertVehicle.run(uid, vehicleId, nowSeconds, stopId);
+				if (stopId !== null && stopId !== written?.stopId) recordStop(gtfs, stopId);
+				vehicleWrites.set(key, { at: nowSeconds, stopId });
+			}
+		}),
 
 		/**
 		 * Les courses qui annoncent un écart à l'horaire, à ce relevé des trip updates : partie, une course
@@ -745,16 +981,7 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 			if (day === undefined) return undefined;
 			const { midnight } = day;
 
-			const lines = (statements.dayLines.all(date) as LineRow[])
-				.map((row) => ({
-					routeId: row.route_id,
-					name: row.name,
-					longName: row.long_name,
-					color: row.color,
-					textColor: row.text_color,
-					sortOrder: row.sort_order,
-				}))
-				.sort(compareLines);
+			const lines = (statements.dayLines.all(date) as LineRow[]).map(lineOf).sort(compareLines);
 			const line = lines.find((entry) => entry.routeId === routeId) ?? lines[0];
 			if (line === undefined) return { date, midnight, lines, routeId: null, courses: [] };
 
@@ -770,98 +997,91 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 			}
 			const misses = new Map((lineStatements.misses.all(...scope) as MissRow[]).map((row) => [row.course_uid, row]));
 
-			const courses = (lineStatements.courses.all(...scope) as CourseRow[]).map((row): HistoryCourse => {
-				const departsAt = midnight + row.departure;
-				const arrivesAt = midnight + row.arrival;
-				const seen = vehicles.get(row.course_uid) ?? [];
-				const miss = misses.get(row.course_uid);
-				const cancellation: CourseCancellation | null =
-					row.cancelled === 1
-						? { cause: "modification" }
-						: miss !== undefined
-							? { cause: "missed", reason: miss.reason, detectedAt: miss.detected_at, restoredAt: miss.restored_at }
-							: null;
-
-				// Dans l'ordre où ils l'ont prise une fois partie : un véhicule qui en relaie un autre tombé en
-				// rade vient après lui. Ceux qui ne l'ont qu'attendue à son terminus passent devant.
-				const stopName = (stopId: string | null) => (stopId === null ? null : (names.get(stopId) ?? stopId));
-				const legs = seen
-					.map(
-						(vehicle): CourseVehicle => ({
-							vehicleId: vehicle.vehicle_id,
-							firstSeenAt: vehicle.first_seen_at,
-							lastSeenAt: vehicle.last_seen_at,
-							firstStop: stopName(vehicle.first_stop_id),
-							lastStop: stopName(vehicle.last_stop_id),
-							rode: vehicle.last_seen_at >= departsAt,
-						}),
-					)
-					.sort(
-						(a, b) =>
-							Number(a.rode) - Number(b.rode) ||
-							Math.max(a.firstSeenAt, departsAt) - Math.max(b.firstSeenAt, departsAt) ||
-							a.lastSeenAt - b.lastSeenAt,
-					);
-				const rode = legs.filter((vehicle) => vehicle.rode);
-
-				// Celui qu'on voit sur la course en ce moment ; deux le temps d'une relève, et c'est alors celui
-				// qui vient d'arriver qui la porte — l'autre est en rade.
-				const liveVehicle = [...(live.get(row.course_uid) ?? [])]
-					.filter(([, presence]) => nowSeconds - presence.at <= HISTORY_LIVE_WINDOW)
-					.sort(([, a], [, b]) => b.since - a.since)[0]?.[0];
-				// Le SAE publie encore un moment, avec leur retard, des courses arrivées : un écart à l'horaire ne
-				// dit qu'une course roule en ce moment que jusqu'à son arrivée théorique. Au-delà, seul un
-				// véhicule qui la porte encore le dit.
-				const realtimeAt = liveRealtime.get(row.course_uid);
-				const liveRealtimeSeen =
-					realtimeAt !== undefined && nowSeconds - realtimeAt <= HISTORY_LIVE_WINDOW * 2 && nowSeconds < arrivesAt;
-				const departed = departsAt <= nowSeconds;
-				const realtimeSeen = row.realtime_from !== null;
-
-				let status: CourseStatus;
-				let vehicleId: string | null = null;
-				if (departed && (liveVehicle !== undefined || liveRealtimeSeen)) {
-					status = "running";
-					vehicleId = liveVehicle ?? rode.at(-1)?.vehicleId ?? null;
-				} else if (rode.length > 0 || realtimeSeen) {
-					// Vue rouler mais plus en ce moment : réalisée une fois l'heure d'arrivée passée ; en cours
-					// d'ici là — le SAE perd des véhicules qui roulent bel et bien.
-					status = nowSeconds < arrivesAt ? "running" : "done";
-					// Celui qui l'a menée à son terme.
-					vehicleId = rode.at(-1)?.vehicleId ?? null;
-				} else if (
-					cancellation !== null &&
-					(cancellation.cause === "modification" || cancellation.restoredAt === null)
-				) {
-					status = "cancelled";
-				} else if (nowSeconds < arrivesAt) {
-					status = "planned";
-					// Le véhicule qui l'attend à son terminus, s'il y en a un.
-					vehicleId = liveVehicle ?? [...legs].sort((a, b) => b.lastSeenAt - a.lastSeenAt)[0]?.vehicleId ?? null;
-				} else {
-					status = "unobserved";
-				}
-
-				return {
-					courseId: row.course_uid,
-					tripId: row.trip_id,
-					routeId: row.route_id,
-					directionId: row.direction_id,
-					blockId: row.block_id,
-					origin: names.get(row.origin_stop_id) ?? row.origin_stop_id,
-					destination: names.get(row.destination_stop_id) ?? row.destination_stop_id,
-					departure: row.departure,
-					arrival: row.arrival,
-					status,
-					vehicleId,
-					vehicles: legs,
-					cancellation,
-					realtimeSeen,
-				};
-			});
+			const courses = (lineStatements.courses.all(...scope) as CourseRow[]).map((row) =>
+				describe(row, midnight, vehicles.get(row.course_uid) ?? [], misses.get(row.course_uid), names, nowSeconds),
+			);
 
 			return { date, midnight, lines, routeId: line.routeId, courses };
 		},
+
+		/** Une course de l'historique dans le détail ; `undefined` pour une course qu'il ne connaît pas. */
+		course(courseId: number, nowSeconds: number): HistoryCourseDetail | undefined {
+			const row = statements.courseById.get(courseId) as
+				| (CourseRow & { service_date: string; midnight: number })
+				| undefined;
+			if (row === undefined) return undefined;
+			const lineRow = statements.line.get(row.route_id) as LineRow | undefined;
+			const names = new Map(
+				(statements.courseStopNames.all(courseId) as { stop_id: string; name: string }[]).map((entry) => [
+					entry.stop_id,
+					entry.name,
+				]),
+			);
+			const course = describe(
+				row,
+				row.midnight,
+				statements.courseVehicles.all(courseId) as VehicleRow[],
+				statements.courseMiss.get(courseId) as MissRow | undefined,
+				names,
+				nowSeconds,
+			);
+
+			const passages = new Map<string, CoursePassage[]>();
+			for (const passage of statements.coursePassages.all(courseId) as PassageRow[]) {
+				const list = passages.get(passage.vehicle_id) ?? [];
+				list.push({
+					stopSequence: passage.stop_sequence,
+					stop: names.get(passage.stop_id) ?? passage.stop_id,
+					scheduled: passage.scheduled,
+					passedAt: passage.passed_at,
+				});
+				passages.set(passage.vehicle_id, list);
+			}
+
+			return {
+				date: row.service_date,
+				midnight: row.midnight,
+				line:
+					lineRow === undefined
+						? {
+								routeId: row.route_id,
+								name: row.route_id,
+								longName: null,
+								color: null,
+								textColor: null,
+								sortOrder: null,
+							}
+						: lineOf(lineRow),
+				course,
+				passages,
+			};
+		},
+	};
+}
+
+/** Ce que le relevé des positions dit d'un véhicule publié sur une course. */
+export type VehicleObservation = {
+	run: ServiceRun;
+	/** Le numéro de parc, « 6232 ». */
+	vehicleId: string;
+	/** Le quai où on le situe — celui où il est, ou celui vers lequel il va ; `null` : on ne l'a pas situé. */
+	stopId: string | null;
+	/** Le rang de ce quai dans la course ; `null` : un arrêt de substitution, ou rien de situé. */
+	stopSequence: number | null;
+	/** Il est arrêté à ce quai (`STOPPED_AT`), et non en route vers lui. */
+	stoppedAt: boolean;
+	/** L'instant de sa position, en secondes epoch ; `null` : celui du relevé. */
+	timestamp: number | null;
+};
+
+function lineOf(row: LineRow): HistoryLine {
+	return {
+		routeId: row.route_id,
+		name: row.name,
+		longName: row.long_name,
+		color: row.color,
+		textColor: row.text_color,
+		sortOrder: row.sort_order,
 	};
 }
 

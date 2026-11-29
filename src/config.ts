@@ -554,6 +554,18 @@ export const HISTORY_LIVE_WINDOW = Temporal.Duration.from({ seconds: 30 }).total
  * position sur une ligne sans temps réel. Large, pour couvrir les gros retards.
  */
 export const HISTORY_OBSERVATION_SLACK = Temporal.Duration.from({ hours: 1 }).total("seconds");
+/**
+ * Silence au-delà duquel le suivi d'un véhicule n'est plus continu : les arrêts qu'il a franchis entre
+ * deux relevés aussi espacés ne se datent pas — le SAE fige des véhicules qui roulent, et la reprise les
+ * daterait tous de l'instant où il les relâche (cf. `useServiceHistory`).
+ */
+export const HISTORY_PASSAGE_GAP = Temporal.Duration.from({ minutes: 1 }).total("seconds");
+/**
+ * Nombre d'arrêts franchis d'un relevé à l'autre au-delà duquel on ne les date pas non plus : dix
+ * secondes n'en laissent franchir qu'un ou deux, davantage trahit un véhicule figé que la source a
+ * continué de réhorodater.
+ */
+export const HISTORY_PASSAGE_JUMP = 3;
 
 /**
  * Identifiants de l'interface d'administration. Sans eux, l'interface n'est PAS montée du tout : une

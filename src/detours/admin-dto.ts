@@ -536,6 +536,32 @@ export type TimelineCourseDto = {
 	realtimeSeen: boolean;
 };
 
+/**
+ * Le passage réel d'un véhicule à un arrêt de la course, et l'heure théorique de l'arrêt telle que le
+ * GTFS la donnait alors.
+ */
+export type CoursePassageDto = {
+	stopSequence: number;
+	/** Le nom de l'arrêt — à défaut, son code. */
+	stop: string;
+	/** Secondes depuis le minuit de la journée de service ; `null` : le GTFS n'en donnait pas. */
+	scheduled: number | null;
+	/** Secondes epoch. */
+	passedAt: number;
+};
+
+/** Une course de l'historique dans le détail, telle que la montre sa fenêtre. */
+export type CourseDetailDto = {
+	/** La journée de service, « AAAA-MM-JJ », et son minuit en secondes epoch. */
+	date: string;
+	midnight: number;
+	now: number;
+	line: TimelineLineDto;
+	course: TimelineCourseDto;
+	/** Véhicule → ses passages réels, par rang d'arrêt ; rien pour un véhicule qu'on n'a pas suivi d'arrêt en arrêt. */
+	passages: Record<string, CoursePassageDto[]>;
+};
+
 /** Une ligne de l'historique, avec son nom long (`route_long_name`) ; `null` : le GTFS n'en donnait pas. */
 export type TimelineLineDto = LineDto & { longName: string | null };
 

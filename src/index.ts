@@ -85,7 +85,7 @@ import {
 	republishedAlertId,
 	useServiceAlerts,
 } from "./gtfs-rt/use-service-alerts.js";
-import { useServiceHistory } from "./gtfs-rt/use-service-history.js";
+import { useServiceHistory, type VehicleObservation } from "./gtfs-rt/use-service-history.js";
 import { canonicalStopId, normalizeStopName, startTimeOf, useStaticGtfs } from "./gtfs-rt/use-static-gtfs.js";
 import { type RememberedStopTime, useStopTimeMemory } from "./gtfs-rt/use-stop-time-memory.js";
 import { useVehicleFleet } from "./gtfs-rt/use-vehicle-fleet.js";
@@ -785,18 +785,16 @@ async function poll() {
 	// `resolveServiceRun`).
 	serviceHistory.observeVehicles(
 		[
-			...[...registry.publishable(nowSeconds).values()].flatMap(({ trip, vehicle, stopId }) => {
-				const vehicleId = vehicle?.id?.split(":").at(-1);
-				return trip?.tripId && trip.startDate && vehicleId
-					? [{ run: { tripId: trip.tripId, date: trip.startDate }, vehicleId, stopId: stopId || null }]
+			...[...registry.publishable(nowSeconds).values()].flatMap((position) => {
+				const { trip } = position;
+				return trip?.tripId && trip.startDate
+					? observationOf(position, { tripId: trip.tripId, date: trip.startDate })
 					: [];
 			}),
-			...[...relayedNetworks.vehiclePositions(nowSeconds).values()].flatMap(({ trip, vehicle, stopId }) => {
-				const vehicleId = vehicle?.id?.split(":").at(-1);
-				const run = trip?.tripId
-					? resolveServiceRun(staticGtfs.data, candidateDays, trip.tripId, nowSeconds)
-					: undefined;
-				return run !== undefined && vehicleId ? [{ run, vehicleId, stopId: stopId || null }] : [];
+			...[...relayedNetworks.vehiclePositions(nowSeconds).values()].flatMap((position) => {
+				const tripId = position.trip?.tripId;
+				const run = tripId ? resolveServiceRun(staticGtfs.data, candidateDays, tripId, nowSeconds) : undefined;
+				return run === undefined ? [] : observationOf(position, run);
 			}),
 		],
 		nowSeconds,
@@ -818,6 +816,28 @@ async function poll() {
 	console.log(
 		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyOnly.length} known only to it, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${unlocated} unlocated, ${forgotten} forgotten).`,
 	);
+}
+
+/**
+ * Ce que l'historique des voitures retient d'une position publiée sur une course : le véhicule, le quai
+ * où on le situe et son rang, s'il y est arrêté, et l'instant de la position (cf. `useServiceHistory`).
+ */
+function observationOf(
+	position: GtfsRealtime.transit_realtime.IVehiclePosition,
+	run: ServiceRun,
+): VehicleObservation[] {
+	const vehicleId = position.vehicle?.id?.split(":").at(-1);
+	if (!vehicleId) return [];
+	return [
+		{
+			run,
+			vehicleId,
+			stopId: position.stopId || null,
+			stopSequence: typeof position.currentStopSequence === "number" ? position.currentStopSequence : null,
+			stoppedAt: position.currentStatus === GtfsRealtime.transit_realtime.VehiclePosition.VehicleStopStatus.STOPPED_AT,
+			timestamp: Number(position.timestamp ?? 0) || null,
+		},
+	];
 }
 
 /**

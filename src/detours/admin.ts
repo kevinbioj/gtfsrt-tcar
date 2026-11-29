@@ -19,7 +19,7 @@ import {
 	periodsOverlap,
 	publishedPeriods,
 } from "../gtfs-rt/use-service-alerts.js";
-import type { ServiceHistory } from "../gtfs-rt/use-service-history.js";
+import type { HistoryCourse, HistoryLine, ServiceHistory } from "../gtfs-rt/use-service-history.js";
 import { courseKey, normalizeStopName, type RoutePattern, type StaticGtfs } from "../gtfs-rt/use-static-gtfs.js";
 import type { RoadGraph, RoadGraphHandle } from "../routing/road-graph.js";
 import { routeOnRoad } from "../routing/route-on-road.js";
@@ -30,6 +30,7 @@ import type {
 	AlertDto,
 	AlertPhase,
 	AlertPublication,
+	CourseDetailDto,
 	DepartureDayDto,
 	DepartureDto,
 	FeedClock,
@@ -44,7 +45,9 @@ import type {
 	RouteDto,
 	StatusDto,
 	StopGroupDto,
+	TimelineCourseDto,
 	TimelineDto,
+	TimelineLineDto,
 	TripSetDto,
 } from "./admin-dto.js";
 import { deduceBounds, overlappingSegments, removesStops, type SegmentBounds } from "./bounds.js";
@@ -405,27 +408,34 @@ export function adminRoutes(deps: AdminDependencies): Hono {
 		if (day === undefined)
 			return c.json({ date, midnight: null, now, dates, lines: [], routeId: null, courses: [] } satisfies TimelineDto);
 
-		const lines = day.lines.map((line) => ({
-			routeId: line.routeId,
-			line: line.name,
-			longName: line.longName,
-			color: line.color ?? NEUTRAL_LINE.color,
-			textColor: line.textColor ?? NEUTRAL_LINE.textColor,
-		}));
 		return c.json({
 			date,
 			midnight: day.midnight,
 			now,
 			dates,
-			lines,
+			lines: day.lines.map(timelineLineOf),
 			routeId: day.routeId,
-			courses: day.courses.map(({ blockId, vehicleId, ...course }) => ({
-				...course,
-				// « TCAR:0107 » se lit « 0107 ».
-				block: blockId === null ? null : blockId.slice(blockId.indexOf(":") + 1),
-				vehicle: vehicleId,
-			})),
+			courses: day.courses.map(timelineCourseOf),
 		} satisfies TimelineDto);
+	});
+
+	/**
+	 * Une course de l'historique dans le détail : ce qu'en montre la frise, et les passages réels de
+	 * chaque véhicule aux arrêts, à comparer à l'horaire théorique.
+	 */
+	admin.get("/api/timeline/courses/:courseId", (c) => {
+		const courseId = Number(c.req.param("courseId"));
+		const detail = Number.isInteger(courseId) ? deps.history.course(courseId, nowSeconds()) : undefined;
+		if (detail === undefined) return c.json({ code: 404, message: "Course inconnue de l'historique." }, 404);
+
+		return c.json({
+			date: isoDate(detail.date),
+			midnight: detail.midnight,
+			now: nowSeconds(),
+			line: timelineLineOf(detail.line),
+			course: timelineCourseOf(detail.course),
+			passages: Object.fromEntries(detail.passages),
+		} satisfies CourseDetailDto);
 	});
 
 	/**
@@ -1010,6 +1020,27 @@ function adminPage(): string | undefined {
 	const page = readFileSync(path, "utf8");
 	if (process.env.NODE_ENV === "production") cachedPage = page;
 	return page;
+}
+
+/** Une ligne de l'historique, telle que l'interface la montre ; une ligne sans couleur prend la neutre. */
+function timelineLineOf(line: HistoryLine): TimelineLineDto {
+	return {
+		routeId: line.routeId,
+		line: line.name,
+		longName: line.longName,
+		color: line.color ?? NEUTRAL_LINE.color,
+		textColor: line.textColor ?? NEUTRAL_LINE.textColor,
+	};
+}
+
+/** Une course de l'historique, telle que l'interface la montre. */
+function timelineCourseOf({ blockId, vehicleId, ...course }: HistoryCourse): TimelineCourseDto {
+	return {
+		...course,
+		// « TCAR:0107 » se lit « 0107 ».
+		block: blockId === null ? null : blockId.slice(blockId.indexOf(":") + 1),
+		vehicle: vehicleId,
+	};
 }
 
 /** « 20261129 », comme le GTFS l'écrit, se lit « 2026-11-29 ». */
