@@ -530,6 +530,32 @@ export const STATE_CACHE_PATH = ".state.json";
 export const DETOURS_DB_PATH = ".cache/detours.sqlite";
 
 /**
+ * Base de l'historique des voitures : chaque journée de service telle que le GTFS la prévoyait, et ce
+ * qu'il est advenu de chacune de ses courses (cf. `useServiceHistory`). Rien ne s'en efface. Rangée
+ * dans `.cache` comme celle des modifications, pour la même raison ; une base à part, parce qu'elle
+ * ne fait que grossir et que rien de ce qui se saisit n'en dépend.
+ */
+export const HISTORY_DB_PATH = ".cache/history.sqlite";
+/**
+ * Intervalle minimal entre deux réécritures du dernier relevé d'un véhicule sur une course : la base
+ * n'a pas à suivre chaque relevé des positions, la minute suffit à dater une course (cf.
+ * `useServiceHistory`). Le relevé qui suit le départ théorique s'écrit toujours, lui : c'est lui qui
+ * prouve qu'elle est partie.
+ */
+export const HISTORY_WRITE_INTERVAL = Temporal.Duration.from({ minutes: 1 }).total("seconds");
+/**
+ * Fraîcheur au-delà de laquelle un véhicule ne réalise plus la course « en ce moment » : trois relevés
+ * des positions manqués.
+ */
+export const HISTORY_LIVE_WINDOW = Temporal.Duration.from({ seconds: 30 }).total("seconds");
+/**
+ * Écart à l'horaire théorique au-delà duquel un véhicule publié sur une course n'en dit plus rien :
+ * avant, il ne l'attend pas encore ; après, il n'y est resté que parce que le registre en rafraîchit la
+ * position sur une ligne sans temps réel. Large, pour couvrir les gros retards.
+ */
+export const HISTORY_OBSERVATION_SLACK = Temporal.Duration.from({ hours: 1 }).total("seconds");
+
+/**
  * Identifiants de l'interface d'administration. Sans eux, l'interface n'est PAS montée du tout : une
  * page ouverte vaudrait moins qu'une page absente, et un mot de passe par défaut encore moins.
  */

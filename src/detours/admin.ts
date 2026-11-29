@@ -19,6 +19,7 @@ import {
 	periodsOverlap,
 	publishedPeriods,
 } from "../gtfs-rt/use-service-alerts.js";
+import type { ServiceHistory } from "../gtfs-rt/use-service-history.js";
 import { courseKey, normalizeStopName, type RoutePattern, type StaticGtfs } from "../gtfs-rt/use-static-gtfs.js";
 import type { RoadGraph, RoadGraphHandle } from "../routing/road-graph.js";
 import { routeOnRoad } from "../routing/route-on-road.js";
@@ -43,6 +44,7 @@ import type {
 	RouteDto,
 	StatusDto,
 	StopGroupDto,
+	TimelineDto,
 	TripSetDto,
 } from "./admin-dto.js";
 import { deduceBounds, overlappingSegments, removesStops, type SegmentBounds } from "./bounds.js";
@@ -134,6 +136,8 @@ export type AdminDependencies = {
 	rebuild: () => void;
 	/** Les courses TCAR non honorées faute de matériel, et leur rétablissement (cf. `useMissedTrips`). */
 	missedTrips: MissedTrips;
+	/** L'historique des voitures, journée par journée (cf. `useServiceHistory`). */
+	history: ServiceHistory;
 	/** Relève les trip updates sans attendre la ronde : un rétablissement s'y voit aussitôt. */
 	refreshTripUpdates: () => void;
 };
@@ -381,6 +385,46 @@ export function adminRoutes(deps: AdminDependencies): Hono {
 					})),
 			}));
 		return c.json({ lines } satisfies MissedTripsDto);
+	});
+
+	/**
+	 * Une journée de l'historique des voitures, vue d'une ligne : ses courses et celles de ses voitures,
+	 * et ce qu'il en est advenu. `date` (« AAAA-MM-JJ ») vaut aujourd'hui par défaut, `routeId` la
+	 * première ligne du réseau. Tout se lit dans l'historique, rien dans le GTFS chargé : une journée
+	 * passée se montre telle qu'elle était prévue, quoi qu'en dise le GTFS depuis.
+	 */
+	admin.get("/api/timeline", (c) => {
+		const requested = c.req.query("date");
+		if (requested !== undefined && !DATE_PATTERN.test(requested))
+			return c.json({ code: 400, message: "Date « AAAA-MM-JJ » attendue." }, 400);
+
+		const now = nowSeconds();
+		const date = requested ?? Temporal.Now.plainDateISO(TIME_ZONE).toString();
+		const dates = deps.history.dates().map(isoDate);
+		const day = deps.history.day(date.replaceAll("-", ""), c.req.query("routeId") ?? null, now);
+		if (day === undefined)
+			return c.json({ date, midnight: null, now, dates, lines: [], routeId: null, courses: [] } satisfies TimelineDto);
+
+		const lines = day.lines.map((line) => ({
+			routeId: line.routeId,
+			line: line.name,
+			color: line.color ?? NEUTRAL_LINE.color,
+			textColor: line.textColor ?? NEUTRAL_LINE.textColor,
+		}));
+		return c.json({
+			date,
+			midnight: day.midnight,
+			now,
+			dates,
+			lines,
+			routeId: day.routeId,
+			courses: day.courses.map(({ blockId, vehicleId, ...course }) => ({
+				...course,
+				// « TCAR:0107 » se lit « 0107 ».
+				block: blockId === null ? null : blockId.slice(blockId.indexOf(":") + 1),
+				vehicle: vehicleId,
+			})),
+		} satisfies TimelineDto);
 	});
 
 	/**
@@ -965,6 +1009,11 @@ function adminPage(): string | undefined {
 	const page = readFileSync(path, "utf8");
 	if (process.env.NODE_ENV === "production") cachedPage = page;
 	return page;
+}
+
+/** « 20261129 », comme le GTFS l'écrit, se lit « 2026-11-29 ». */
+function isoDate(date: string): string {
+	return `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6, 8)}`;
 }
 
 function nowSeconds(): number {

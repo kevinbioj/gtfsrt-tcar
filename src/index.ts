@@ -11,6 +11,7 @@ import {
 	DETOURS_DB_PATH,
 	FEED_FETCH_TIMEOUT,
 	GTFS_CHECK_INTERVAL,
+	HISTORY_DB_PATH,
 	LEGACY_BACKFILLED_STOPS,
 	LEGACY_GTFS_URL,
 	LEGACY_TAKEOVER_DELAY,
@@ -84,6 +85,7 @@ import {
 	republishedAlertId,
 	useServiceAlerts,
 } from "./gtfs-rt/use-service-alerts.js";
+import { useServiceHistory } from "./gtfs-rt/use-service-history.js";
 import { canonicalStopId, normalizeStopName, startTimeOf, useStaticGtfs } from "./gtfs-rt/use-static-gtfs.js";
 import { type RememberedStopTime, useStopTimeMemory } from "./gtfs-rt/use-stop-time-memory.js";
 import { useVehicleFleet } from "./gtfs-rt/use-vehicle-fleet.js";
@@ -175,6 +177,11 @@ const modificationIndex = useModificationIndex(detourStore, staticGtfs, () => se
 // Les courses TCAR qui ne circulent pas faute de matériel, publiées supprimées (cf. `useMissedTrips`).
 // Ce qu'il en savait au dernier arrêt lui revient : le SAE ne redira pas ce qu'il a cessé de publier.
 const missedTrips = useMissedTrips(staticGtfs, restored?.missedTrips);
+// L'historique des voitures : chaque journée telle que le GTFS la prévoyait, et ce qu'il est advenu de
+// ses courses (cf. `useServiceHistory`). La journée se planifie dès maintenant : l'interface la montre
+// avant même le premier relevé.
+const serviceHistory = useServiceHistory(HISTORY_DB_PATH, staticGtfs);
+serviceHistory.plan(Math.floor(Date.now() / 1000));
 // Sa présence est constatée ici, ses octets ne seront lus qu'au premier accrochage.
 const roadGraph = useRoadGraph(ROAD_GRAPH_PATH);
 // Rien qu'une affaire d'affichage : on ne l'attend pas, l'interface s'en passe le temps qu'il arrive.
@@ -242,6 +249,7 @@ if (ADMIN_USERNAME && ADMIN_PASSWORD) {
 				scheduleUnpublication();
 			},
 			missedTrips,
+			history: serviceHistory,
 			refreshTripUpdates: () => void refreshTripUpdates(),
 		}),
 	);
@@ -771,6 +779,17 @@ async function poll() {
 		if (trip?.tripId && trip.startDate)
 			missedTrips.observeVehicle({ tripId: trip.tripId, date: trip.startDate }, candidateDays, nowSeconds);
 	}
+	// L'historique les lit au même endroit, et pour la même raison : c'est le véhicule publié qui a
+	// réalisé la course, pas celui que la source lui prête.
+	serviceHistory.observeVehicles(
+		[...registry.publishable(nowSeconds).values()].flatMap(({ trip, vehicle, stopId }) => {
+			const vehicleId = vehicle?.id?.split(":").at(-1);
+			return trip?.tripId && trip.startDate && vehicleId
+				? [{ run: { tripId: trip.tripId, date: trip.startDate }, vehicleId, stopId: stopId || null }]
+				: [];
+		}),
+		nowSeconds,
+	);
 
 	saveState(
 		STATE_CACHE_PATH,
@@ -1252,6 +1271,19 @@ async function pollTripUpdates() {
 			if (tripUpdate === undefined || !missedTrips.isCancelled(tripId, date)) continue;
 			declareCancelled(tripUpdate);
 		}
+
+		// L'historique des voitures suit : la journée planifiée — un GTFS rechargé la réécrit —, les courses
+		// qui annoncent un écart à l'horaire, celles qui manquent, celles qu'une modification annule.
+		serviceHistory.plan(nowSeconds);
+		serviceHistory.observeRealtime(
+			[...presentRuns].flatMap(([run, deviates]) => (deviates ? [splitRun(run)] : [])),
+			nowSeconds,
+		);
+		serviceHistory.recordMisses(missedTrips.list());
+		serviceHistory.recordCancellations(
+			(tripId, midnight) => isCancelled(modificationIndex.cancelIndex, staticGtfs.data, tripId, midnight),
+			nowSeconds,
+		);
 
 		// Toutes les autres courses des vingt-quatre heures à venir qui n'ont pas fini de circuler : le
 		// flux source les ignore, l'horaire théorique les connaît (cf. `scheduledTripUpdates`).

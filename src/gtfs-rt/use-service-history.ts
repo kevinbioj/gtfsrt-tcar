@@ -1,0 +1,890 @@
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+
+import { HISTORY_LIVE_WINDOW, HISTORY_OBSERVATION_SLACK, HISTORY_WRITE_INTERVAL } from "../config.js";
+import { HOME_NETWORK, networkOf } from "../utils/network.js";
+import { type ServiceDay, type ServiceRun, serviceDays, tripRun } from "./scheduled-trips.js";
+import { type MissedReason, type MissedTrip, type MissedTripSchedule, scheduleOf } from "./use-missed-trips.js";
+import { courseKey, type StaticGtfs } from "./use-static-gtfs.js";
+
+/**
+ * Les journées de service que l'historique tient prévues d'avance : la veille, dont les courses
+ * d'après minuit roulent encore, le jour, et le lendemain, dont les premières courses s'attendent
+ * dès le soir.
+ */
+const PLANNED_DAYS = [-1, 0, 1] as const;
+
+/**
+ * Le schéma, dans l'ordre où il s'applique, comme celui des modifications (cf. `MIGRATIONS` de
+ * `detours/store.ts`) : `PRAGMA user_version` retient où l'on en est.
+ *
+ * Rien n'y renvoie au GTFS chargé. Une course y est ce que le GTFS en disait quand on l'a inscrite —
+ * ligne, sens, voiture, terminus, horaires —, et les noms de lignes et d'arrêts se gardent à part, au
+ * dernier état connu : un GTFS qui renumérote ses courses, ses voitures ou ses quais, ou qui ne décrit
+ * plus une journée passée, n'y change rien.
+ */
+const MIGRATIONS: readonly string[] = [
+	`
+	-- Une journée de service inscrite : son minuit, et le GTFS qui l'a planifiée en dernier (cf. plan).
+	CREATE TABLE service_days (
+		-- AAAAMMJJ, comme le GTFS.
+		service_date TEXT    PRIMARY KEY,
+		midnight     INTEGER NOT NULL,
+		-- L'instant de chargement du GTFS (cf. useStaticGtfs) : un autre, et la journée se replanifie.
+		gtfs_version INTEGER NOT NULL,
+		planned_at   INTEGER NOT NULL
+	) STRICT;
+
+	-- Les lignes, telles que le dernier GTFS qui les décrivait les nommait et les colorait.
+	CREATE TABLE lines (
+		route_id   TEXT    PRIMARY KEY,
+		name       TEXT    NOT NULL,
+		-- « #RRGGBB » ; NULL : le GTFS n'en donnait pas.
+		color      TEXT,
+		text_color TEXT,
+		sort_order INTEGER
+	) STRICT;
+
+	-- Les quais, sous le dernier nom que le GTFS leur donnait.
+	CREATE TABLE stops (
+		stop_id TEXT PRIMARY KEY,
+		name    TEXT NOT NULL
+	) STRICT;
+
+	-- Une course d'une journée de service, telle que le GTFS la décrivait.
+	CREATE TABLE courses (
+		course_uid          INTEGER PRIMARY KEY AUTOINCREMENT,
+		service_date        TEXT    NOT NULL REFERENCES service_days (service_date),
+		-- Ce qui la désigne d'un GTFS à l'autre (cf. courseKey) : ligne, sens, quai et heure de départ.
+		course_key          TEXT    NOT NULL,
+		-- Le trip_id du dernier GTFS qui l'a décrite, pour mémoire : rien ne s'y rattache.
+		trip_id             TEXT    NOT NULL,
+		route_id            TEXT    NOT NULL,
+		direction_id        INTEGER NOT NULL,
+		-- La voiture (block_id, « TCAR:0107 ») ; NULL : le GTFS n'en donnait pas.
+		block_id            TEXT,
+		origin_stop_id      TEXT    NOT NULL,
+		destination_stop_id TEXT    NOT NULL,
+		-- Secondes depuis le minuit de la journée de service, au-delà de 24 h après minuit.
+		departure           INTEGER NOT NULL,
+		arrival             INTEGER NOT NULL,
+		-- 1 : inscrite d'après ce qu'on l'a vue faire, le GTFS qui a planifié la journée ne la décrivant pas.
+		added               INTEGER NOT NULL DEFAULT 0,
+		-- Retirée par un GTFS rechargé avant son départ : elle n'a jamais été à réaliser.
+		withdrawn_at        INTEGER,
+		-- 1 : annulée par une modification, au dernier état avant son départ.
+		cancelled           INTEGER NOT NULL DEFAULT 0,
+		-- Le premier et le dernier relevé où, partie, elle annonçait un écart à l'horaire : elle roulait.
+		realtime_from       INTEGER,
+		realtime_to         INTEGER,
+		UNIQUE (service_date, course_key)
+	) STRICT;
+	CREATE INDEX courses_by_route ON courses (service_date, route_id);
+	CREATE INDEX courses_by_block ON courses (service_date, block_id);
+
+	-- Les véhicules publiés sur une course, du premier au dernier relevé. Une course en compte plusieurs
+	-- quand un véhicule tombe en rade et qu'un autre la reprend : chacun dit d'où à où il l'a portée.
+	CREATE TABLE course_vehicles (
+		course_uid    INTEGER NOT NULL REFERENCES courses (course_uid),
+		-- Le numéro de parc, « 6232 ».
+		vehicle_id    TEXT    NOT NULL,
+		first_seen_at INTEGER NOT NULL,
+		last_seen_at  INTEGER NOT NULL,
+		-- Le quai où il se trouvait au premier et au dernier relevé ; NULL : on ne l'a pas situé.
+		first_stop_id TEXT,
+		last_stop_id  TEXT,
+		PRIMARY KEY (course_uid, vehicle_id)
+	) STRICT;
+
+	-- Les courses constatées non honorées (cf. useMissedTrips).
+	CREATE TABLE course_misses (
+		course_uid  INTEGER PRIMARY KEY REFERENCES courses (course_uid),
+		reason      TEXT    NOT NULL CHECK (reason IN ('absent', 'ghost')),
+		detected_at INTEGER NOT NULL,
+		-- Rétablie par l'exploitant ; NULL : publiée supprimée.
+		restored_at INTEGER
+	) STRICT;
+	`,
+];
+
+/**
+ * Ce qu'il est advenu d'une course :
+ *
+ *  - `planned` : à réaliser — elle n'est pas partie, ou vient de partir sans qu'on en sache rien encore ;
+ *  - `running` : en cours — partie, un véhicule la porte en ce moment, ou elle annonce un écart à l'horaire ;
+ *  - `done` : réalisée — un véhicule l'a portée une fois partie, ou elle a annoncé un écart ;
+ *  - `cancelled` : supprimée — par une modification, ou constatée non honorée et non rétablie ;
+ *  - `unobserved` : sans donnée — arrivée à son terminus sans que rien ne dise qu'elle ait roulé.
+ *
+ * Ce qu'on a vu rouler l'emporte sur toute suppression : une course constatée non honorée à laquelle
+ * un véhicule s'est rattaché en retard a été réalisée.
+ */
+export type CourseStatus = "planned" | "running" | "done" | "cancelled" | "unobserved";
+
+/**
+ * Un véhicule vu sur une course : du premier au dernier relevé, en secondes epoch, et les arrêts où il
+ * se trouvait alors — ceux qu'il a pris et laissés, quand un autre l'a relayé.
+ */
+export type CourseVehicle = {
+	vehicleId: string;
+	firstSeenAt: number;
+	lastSeenAt: number;
+	firstStop: string | null;
+	lastStop: string | null;
+	/**
+	 * Il l'a portée une fois partie. Sinon, il n'a fait que l'attendre à son terminus : un véhicule
+	 * tombé en rade avant le départ, que remplace celui qui l'a réalisée.
+	 */
+	rode: boolean;
+};
+
+export type CourseCancellation =
+	| { cause: "modification" }
+	| { cause: "missed"; reason: MissedReason; detectedAt: number; restoredAt: number | null };
+
+/** Une course de l'historique, telle que le GTFS la décrivait, et ce qu'il en est advenu. */
+export type HistoryCourse = {
+	courseId: number;
+	tripId: string;
+	routeId: string;
+	directionId: number;
+	blockId: string | null;
+	origin: string;
+	destination: string;
+	departure: number;
+	arrival: number;
+	status: CourseStatus;
+	/**
+	 * Le véhicule qui la porte en ce moment, celui qui l'a menée à son terme — le dernier, quand un autre
+	 * a relayé un véhicule tombé en rade —, ou celui qui l'attend ; `null` sans lui.
+	 */
+	vehicleId: string | null;
+	/** Tous ceux qu'on y a vus, dans l'ordre où ils l'ont prise. */
+	vehicles: CourseVehicle[];
+	/** La suppression qui l'a touchée — même démentie depuis par un véhicule, ou rétablie. */
+	cancellation: CourseCancellation | null;
+	/** Elle a annoncé un écart à l'horaire, preuve qu'elle roulait même sans véhicule rattaché. */
+	realtimeSeen: boolean;
+};
+
+/** Une ligne, sous son dernier nom connu. */
+export type HistoryLine = {
+	routeId: string;
+	name: string;
+	color: string | null;
+	textColor: string | null;
+	sortOrder: number | null;
+};
+
+/** Une journée de service de l'historique, vue d'une ligne. */
+export type HistoryDay = {
+	date: string;
+	midnight: number;
+	/** Les lignes qui ont au moins une course ce jour-là, dans l'ordre du réseau. */
+	lines: HistoryLine[];
+	/** La ligne montrée — celle demandée, à défaut la première du réseau ; `null` sans aucune. */
+	routeId: string | null;
+	/**
+	 * Les courses de la ligne, et celles de ses voitures sur d'autres lignes — une voiture se suit d'un
+	 * bout à l'autre de sa journée —, par départ. Celles qu'un GTFS rechargé a retirées n'y sont pas.
+	 */
+	courses: HistoryCourse[];
+};
+
+/** Ce que l'historique garde en mémoire d'une course des journées tenues prévues. */
+type ActiveCourse = {
+	uid: number;
+	tripId: string;
+	midnight: number;
+	departure: number;
+	arrival: number;
+	cancelled: boolean;
+};
+
+type CourseRow = {
+	course_uid: number;
+	trip_id: string;
+	route_id: string;
+	direction_id: number;
+	block_id: string | null;
+	origin_stop_id: string;
+	destination_stop_id: string;
+	departure: number;
+	arrival: number;
+	cancelled: number;
+	realtime_from: number | null;
+};
+
+type VehicleRow = {
+	course_uid: number;
+	vehicle_id: string;
+	first_seen_at: number;
+	last_seen_at: number;
+	first_stop_id: string | null;
+	last_stop_id: string | null;
+};
+type MissRow = { course_uid: number; reason: MissedReason; detected_at: number; restored_at: number | null };
+type LineRow = {
+	route_id: string;
+	name: string;
+	color: string | null;
+	text_color: string | null;
+	sort_order: number | null;
+};
+
+/**
+ * L'historique des voitures : pour chaque journée de service, les courses que le GTFS prévoyait, et ce
+ * qu'il en est advenu — réalisées, et par quel véhicule ; supprimées ; restées sans nouvelles.
+ *
+ * Il est fait pour durer plus longtemps que le GTFS qui l'a rempli. Une journée s'inscrit telle que le
+ * GTFS la prévoit, dès la veille (cf. {@link PLANNED_DAYS}), et une course s'y désigne par sa ligne, son
+ * sens, son quai et son heure de départ (cf. `courseKey`), jamais par son `trip_id` : un GTFS rechargé
+ * qui renumérote ses courses les retrouve. Il ne réécrit que l'avenir. Une course qui n'est pas partie
+ * prend ce qu'il en dit — voiture, terminus, arrivée —, et celle qu'il ne décrit plus est retirée ;
+ * une course partie n'en bouge plus, qu'il la décrive autrement ou plus du tout.
+ *
+ * Ce qu'on voit rouler s'y rattache de la même façon : la course que le flux publie est rapportée à sa
+ * clé dans le GTFS chargé. Une course qu'on voit rouler et que la journée inscrite ne connaît pas — le
+ * GTFS a changé depuis son départ — y est ajoutée : elle a roulé.
+ *
+ * Rien de ce qu'il fait ne fait échouer le feed : une erreur de la base se dit au journal, et le relevé
+ * suit son cours.
+ */
+export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; importedAt: Temporal.Instant }) {
+	mkdirSync(dirname(path), { recursive: true });
+
+	const db = new DatabaseSync(path);
+	db.exec("PRAGMA journal_mode = WAL");
+	db.exec("PRAGMA synchronous = NORMAL");
+	db.exec("PRAGMA foreign_keys = ON");
+	db.exec("PRAGMA busy_timeout = 2000");
+	migrate(db);
+
+	const statements = {
+		day: db.prepare("SELECT midnight, gtfs_version FROM service_days WHERE service_date = ?"),
+		upsertDay: db.prepare(
+			`INSERT INTO service_days (service_date, midnight, gtfs_version, planned_at) VALUES (?, ?, ?, ?)
+			 ON CONFLICT (service_date) DO UPDATE SET gtfs_version = excluded.gtfs_version, planned_at = excluded.planned_at`,
+		),
+		dates: db.prepare("SELECT service_date FROM service_days ORDER BY service_date"),
+		upsertLine: db.prepare(
+			`INSERT INTO lines (route_id, name, color, text_color, sort_order) VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT (route_id) DO UPDATE SET name = excluded.name, color = excluded.color,
+			 text_color = excluded.text_color, sort_order = excluded.sort_order`,
+		),
+		upsertStop: db.prepare(
+			"INSERT INTO stops (stop_id, name) VALUES (?, ?) ON CONFLICT (stop_id) DO UPDATE SET name = excluded.name",
+		),
+		dayCourses: db.prepare(
+			"SELECT course_uid, course_key, departure, withdrawn_at FROM courses WHERE service_date = ?",
+		),
+		courseByKey: db.prepare(
+			"SELECT course_uid, departure, arrival, withdrawn_at FROM courses WHERE service_date = ? AND course_key = ?",
+		),
+		restoreCourse: db.prepare("UPDATE courses SET withdrawn_at = NULL WHERE course_uid = ?"),
+		insertCourse: db.prepare(
+			`INSERT INTO courses (service_date, course_key, trip_id, route_id, direction_id, block_id, origin_stop_id,
+			 destination_stop_id, departure, arrival, added) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		),
+		// Une course qui n'est pas partie prend ce que le GTFS rechargé en dit ; rien ne s'écrit s'il n'en
+		// dit rien de neuf.
+		refreshCourse: db.prepare(
+			`UPDATE courses SET trip_id = ?, block_id = ?, destination_stop_id = ?, arrival = ?, withdrawn_at = NULL
+			 WHERE course_uid = ? AND (trip_id IS NOT ? OR block_id IS NOT ? OR destination_stop_id IS NOT ?
+			 OR arrival IS NOT ? OR withdrawn_at IS NOT NULL)`,
+		),
+		withdrawCourse: db.prepare("UPDATE courses SET withdrawn_at = ? WHERE course_uid = ?"),
+		activeCourses: db.prepare(
+			`SELECT c.course_uid, c.trip_id, c.departure, c.arrival, c.cancelled, d.midnight
+			 FROM courses c JOIN service_days d USING (service_date)
+			 WHERE c.service_date = ? AND c.withdrawn_at IS NULL`,
+		),
+		setCancelled: db.prepare("UPDATE courses SET cancelled = ? WHERE course_uid = ?"),
+		upsertVehicle: db.prepare(
+			`INSERT INTO course_vehicles (course_uid, vehicle_id, first_seen_at, last_seen_at, first_stop_id, last_stop_id)
+			 VALUES (?1, ?2, ?3, ?3, ?4, ?4)
+			 ON CONFLICT (course_uid, vehicle_id) DO UPDATE SET last_seen_at = MAX(last_seen_at, excluded.last_seen_at),
+			 first_stop_id = COALESCE(first_stop_id, excluded.first_stop_id),
+			 last_stop_id = COALESCE(excluded.last_stop_id, last_stop_id)`,
+		),
+		setRealtime: db.prepare(
+			"UPDATE courses SET realtime_from = COALESCE(realtime_from, ?), realtime_to = ? WHERE course_uid = ?",
+		),
+		upsertMiss: db.prepare(
+			`INSERT INTO course_misses (course_uid, reason, detected_at, restored_at) VALUES (?, ?, ?, ?)
+			 ON CONFLICT (course_uid) DO UPDATE SET reason = excluded.reason,
+			 detected_at = MIN(detected_at, excluded.detected_at), restored_at = excluded.restored_at`,
+		),
+		dayLines: db.prepare(
+			`SELECT l.route_id, l.name, l.color, l.text_color, l.sort_order FROM lines l
+			 WHERE l.route_id IN (SELECT DISTINCT route_id FROM courses WHERE service_date = ? AND withdrawn_at IS NULL)`,
+		),
+		stopNames: db.prepare(
+			`SELECT stop_id, name FROM stops WHERE stop_id IN (
+			 SELECT origin_stop_id FROM courses WHERE service_date = ?1
+			 UNION SELECT destination_stop_id FROM courses WHERE service_date = ?1
+			 UNION SELECT v.first_stop_id FROM course_vehicles v JOIN courses c USING (course_uid) WHERE c.service_date = ?1
+			 UNION SELECT v.last_stop_id FROM course_vehicles v JOIN courses c USING (course_uid) WHERE c.service_date = ?1)`,
+		),
+	};
+
+	// Les courses d'une ligne, et toutes celles des voitures qui la desservent ce jour-là.
+	const LINE_SCOPE = `c.service_date = ?1 AND c.withdrawn_at IS NULL AND (c.route_id = ?2 OR c.block_id IN (
+		SELECT block_id FROM courses WHERE service_date = ?1 AND route_id = ?2 AND block_id IS NOT NULL
+		AND withdrawn_at IS NULL))`;
+	const lineStatements = {
+		courses: db.prepare(
+			`SELECT c.course_uid, c.trip_id, c.route_id, c.direction_id, c.block_id, c.origin_stop_id,
+			 c.destination_stop_id, c.departure, c.arrival, c.cancelled, c.realtime_from
+			 FROM courses c WHERE ${LINE_SCOPE} ORDER BY c.departure`,
+		),
+		vehicles: db.prepare(
+			`SELECT v.course_uid, v.vehicle_id, v.first_seen_at, v.last_seen_at, v.first_stop_id, v.last_stop_id
+			 FROM course_vehicles v JOIN courses c USING (course_uid) WHERE ${LINE_SCOPE}`,
+		),
+		misses: db.prepare(
+			`SELECT m.course_uid, m.reason, m.detected_at, m.restored_at
+			 FROM course_misses m JOIN courses c USING (course_uid) WHERE ${LINE_SCOPE}`,
+		),
+	};
+
+	/** Le GTFS d'après lequel les clés de {@link uids} ont été calculées. */
+	let gtfsVersion: number | undefined;
+	/** Course du GTFS chargé et journée (cf. `tripRun`) → course de l'historique. */
+	const uids = new Map<string, number>();
+	/** Les courses des journées tenues prévues (cf. {@link PLANNED_DAYS}). */
+	const active = new Map<number, ActiveCourse>();
+	/** Les journées dont {@link active} porte les courses. */
+	let activeDates: string[] = [];
+	/**
+	 * « course|véhicule » → quand son dernier relevé a été écrit (cf. {@link HISTORY_WRITE_INTERVAL}), et
+	 * à quel arrêt.
+	 */
+	const vehicleWrites = new Map<string, { at: number; stopId: string | null }>();
+	/** Course → quand son dernier écart à l'horaire a été écrit. */
+	const realtimeWrites = new Map<number, number>();
+	/**
+	 * Course → les véhicules qu'on y voit en ce moment : depuis quand sans interruption, et jusqu'à quel
+	 * relevé. Deux à la fois le temps d'une relève, le véhicule en rade étant encore publié.
+	 */
+	const live = new Map<number, Map<string, { since: number; at: number }>>();
+	/** Course → le dernier relevé où elle annonçait un écart à l'horaire. */
+	const liveRealtime = new Map<number, number>();
+	/** Course → ce qui est écrit de son constat de non-honneur, pour ne réécrire que ce qui change. */
+	const missWrites = new Map<number, string>();
+
+	/** Un écrivain de l'historique : d'un bloc, et sans jamais faire échouer l'appelant. */
+	const write = <T extends unknown[]>(label: string, run: (...args: T) => void) => {
+		return (...args: T): void => {
+			try {
+				db.exec("BEGIN");
+				try {
+					run(...args);
+					db.exec("COMMIT");
+				} catch (cause) {
+					db.exec("ROLLBACK");
+					throw cause;
+				}
+			} catch (cause) {
+				console.error(`✘ Service history: ${label} failed.`, cause);
+			}
+		};
+	};
+
+	/** Le nom et les couleurs de la ligne, tels que le GTFS chargé les donne. */
+	const recordLine = (gtfs: StaticGtfs, routeId: string) => {
+		const colors = gtfs.routeColors.get(routeId);
+		statements.upsertLine.run(
+			routeId,
+			gtfs.routeNames.get(routeId) ?? routeId.split(":").at(-1) ?? routeId,
+			colors?.color ?? null,
+			colors?.textColor ?? null,
+			gtfs.routeSortOrders.get(routeId) ?? null,
+		);
+	};
+
+	const recordStop = (gtfs: StaticGtfs, stopId: string) => {
+		const name = gtfs.stopNames.get(stopId);
+		if (name !== undefined) statements.upsertStop.run(stopId, name);
+	};
+
+	/** Inscrit une course d'après ce qu'en dit `schedule` ; rend son identifiant. */
+	const insertCourse = (date: string, tripId: string, schedule: MissedTripSchedule, added: boolean): number => {
+		const { lastInsertRowid } = statements.insertCourse.run(
+			date,
+			keyOf(schedule),
+			tripId,
+			schedule.routeId,
+			schedule.directionId,
+			schedule.blockId,
+			schedule.departure.stopId,
+			schedule.arrival.stopId,
+			schedule.departure.time,
+			schedule.arrival.time,
+			added ? 1 : 0,
+		);
+		return Number(lastInsertRowid);
+	};
+
+	/**
+	 * Inscrit la journée telle que le GTFS chargé la prévoit. Une journée encore jamais inscrite l'est
+	 * tout entière, courses parties comprises — c'est ce qui était prévu, même si on ne les a pas vues
+	 * partir. Il en va de même d'une journée inscrite vide : le GTFS d'alors ne la couvrait pas — il
+	 * commençait au lendemain, ou était échu —, et elle n'a rien à protéger. Sinon, seul l'avenir se
+	 * réécrit : les courses qui ne sont pas parties prennent ce que le GTFS en dit, s'y ajoutent ou s'en
+	 * retirent.
+	 */
+	const planDay = (gtfs: StaticGtfs, day: ServiceDay, version: number, nowSeconds: number) => {
+		statements.upsertDay.run(day.date, day.midnight, version, nowSeconds);
+
+		const existing = new Map(
+			(
+				statements.dayCourses.all(day.date) as {
+					course_uid: number;
+					course_key: string;
+					departure: number;
+					withdrawn_at: number | null;
+				}[]
+			).map((row) => [row.course_key, row]),
+		);
+		const fresh = existing.size === 0;
+		const departed = (departure: number) => day.midnight + departure <= nowSeconds;
+		const planned = new Set<string>();
+		const routes = new Set<string>();
+		const stops = new Set<string>();
+
+		for (const serviceId of day.services) {
+			for (const tripId of gtfs.serviceTrips.get(serviceId) ?? []) {
+				if (networkOf(tripId) !== HOME_NETWORK) continue;
+				const schedule = scheduleOf(gtfs, tripId);
+				if (schedule === undefined) continue;
+				const key = keyOf(schedule);
+				// Deux services du jour qui décrivent la même course : elle n'est à réaliser qu'une fois.
+				if (planned.has(key)) continue;
+				planned.add(key);
+				routes.add(schedule.routeId);
+				stops.add(schedule.departure.stopId).add(schedule.arrival.stopId);
+
+				const prior = existing.get(key);
+				if (prior === undefined) {
+					if (fresh || !departed(schedule.departure.time)) insertCourse(day.date, tripId, schedule, false);
+				} else if (!departed(prior.departure)) {
+					const { blockId, arrival } = schedule;
+					statements.refreshCourse.run(
+						tripId,
+						blockId,
+						arrival.stopId,
+						arrival.time,
+						prior.course_uid,
+						tripId,
+						blockId,
+						arrival.stopId,
+						arrival.time,
+					);
+				}
+			}
+		}
+
+		// Ce que le GTFS ne prévoit plus et qui n'est pas parti n'est plus à réaliser.
+		if (!fresh) {
+			for (const [key, prior] of existing) {
+				if (planned.has(key) || prior.withdrawn_at !== null || departed(prior.departure)) continue;
+				statements.withdrawCourse.run(nowSeconds, prior.course_uid);
+			}
+		}
+
+		for (const routeId of routes) recordLine(gtfs, routeId);
+		for (const stopId of stops) recordStop(gtfs, stopId);
+	};
+
+	/** Recharge en mémoire les courses des journées tenues prévues, et oublie celles qui en sont sorties. */
+	const loadActive = (dates: string[]) => {
+		active.clear();
+		for (const date of dates) {
+			const rows = statements.activeCourses.all(date) as {
+				course_uid: number;
+				trip_id: string;
+				departure: number;
+				arrival: number;
+				cancelled: number;
+				midnight: number;
+			}[];
+			for (const row of rows) {
+				active.set(row.course_uid, {
+					uid: row.course_uid,
+					tripId: row.trip_id,
+					midnight: row.midnight,
+					departure: row.departure,
+					arrival: row.arrival,
+					cancelled: row.cancelled === 1,
+				});
+			}
+		}
+		activeDates = dates;
+
+		const keeps = (uid: number) => active.has(uid);
+		for (const key of vehicleWrites.keys()) if (!keeps(Number(key.split("|")[0]))) vehicleWrites.delete(key);
+		for (const map of [realtimeWrites, live, liveRealtime, missWrites]) {
+			for (const uid of map.keys()) if (!keeps(uid)) map.delete(uid);
+		}
+	};
+
+	/**
+	 * La course de l'historique que désigne une course du GTFS chargé ce jour-là : celle de même clé, et à
+	 * défaut une course ajoutée — la journée inscrite ne la prévoyait pas, elle a pourtant roulé.
+	 * `undefined` pour une course d'un autre réseau, que le GTFS ne décrit pas, ou d'une journée que
+	 * l'historique n'a pas inscrite.
+	 */
+	const courseOf = (run: ServiceRun): number | undefined => {
+		const cacheKey = tripRun(run.tripId, run.date);
+		const cached = uids.get(cacheKey);
+		if (cached !== undefined) return cached;
+
+		if (networkOf(run.tripId) !== HOME_NETWORK) return undefined;
+		const gtfs = staticGtfs.data;
+		const schedule = scheduleOf(gtfs, run.tripId);
+		if (schedule === undefined) return undefined;
+		const uid = ensureCourse(gtfs, run.date, run.tripId, schedule);
+		if (uid !== undefined) uids.set(cacheKey, uid);
+		return uid;
+	};
+
+	/**
+	 * La course de cette clé ce jour-là, ajoutée si la journée inscrite ne la connaît pas — ou rendue à la
+	 * journée, si un GTFS l'en avait retirée : on la voit rouler, elle était donc bien à réaliser.
+	 */
+	const ensureCourse = (
+		gtfs: StaticGtfs,
+		date: string,
+		tripId: string,
+		schedule: MissedTripSchedule,
+	): number | undefined => {
+		const day = statements.day.get(date) as { midnight: number } | undefined;
+		if (day === undefined) return undefined;
+
+		const found = statements.courseByKey.get(date, keyOf(schedule)) as
+			| { course_uid: number; departure: number; arrival: number; withdrawn_at: number | null }
+			| undefined;
+		if (found !== undefined && found.withdrawn_at === null) return found.course_uid;
+
+		let course: ActiveCourse;
+		if (found !== undefined) {
+			statements.restoreCourse.run(found.course_uid);
+			course = {
+				uid: found.course_uid,
+				tripId,
+				midnight: day.midnight,
+				departure: found.departure,
+				arrival: found.arrival,
+				cancelled: false,
+			};
+		} else {
+			course = {
+				uid: insertCourse(date, tripId, schedule, true),
+				tripId,
+				midnight: day.midnight,
+				departure: schedule.departure.time,
+				arrival: schedule.arrival.time,
+				cancelled: false,
+			};
+			recordLine(gtfs, schedule.routeId);
+			recordStop(gtfs, schedule.departure.stopId);
+			recordStop(gtfs, schedule.arrival.stopId);
+		}
+		if (activeDates.includes(date)) active.set(course.uid, course);
+		return course.uid;
+	};
+
+	return {
+		/**
+		 * Inscrit les journées tenues prévues (cf. {@link PLANNED_DAYS}) que le GTFS chargé n'a pas encore
+		 * planifiées : celles qu'on n'a jamais vues, et toutes à chaque GTFS rechargé. Ne coûte rien
+		 * d'autre que trois lectures quand il n'y a rien à faire.
+		 */
+		plan: write("planning", (nowSeconds: number) => {
+			const gtfs = staticGtfs.data;
+			const version = Math.floor(staticGtfs.importedAt.epochMilliseconds / 1000);
+			if (version !== gtfsVersion) {
+				uids.clear();
+				gtfsVersion = version;
+			}
+
+			const days = serviceDays(gtfs, PLANNED_DAYS);
+			let replanned = false;
+			for (const day of days) {
+				const row = statements.day.get(day.date) as { gtfs_version: number } | undefined;
+				if (row?.gtfs_version === version) continue;
+				planDay(gtfs, day, version, nowSeconds);
+				replanned = true;
+			}
+
+			const dates = days.map((day) => day.date);
+			if (replanned || dates.join() !== activeDates.join()) loadActive(dates);
+		}),
+
+		/**
+		 * Les véhicules que le feed publie sur une course, à ce relevé des positions, et le quai où il les
+		 * situe : toutes corrections faites, comme pour les courses non honorées (cf. `observeVehicle` de
+		 * `useMissedTrips`). Un véhicule qui n'attend pas encore sa course, ou qui y reste bien après son
+		 * arrivée, n'en dit rien (cf. {@link HISTORY_OBSERVATION_SLACK}).
+		 *
+		 * Un véhicule qui tombe en rade cesse d'être publié — il ne bouge plus (cf. `useMovementTracker`) —,
+		 * et celui qui reprend la course y paraît à son tour : chacun garde d'où à où il l'a portée. Le
+		 * dernier relevé s'écrit donc à chaque arrêt, et pas seulement toutes les
+		 * {@link HISTORY_WRITE_INTERVAL} : c'est là que se lit l'endroit de la relève.
+		 */
+		observeVehicles: write(
+			"vehicle observation",
+			(observations: readonly { run: ServiceRun; vehicleId: string; stopId: string | null }[], nowSeconds: number) => {
+				const gtfs = staticGtfs.data;
+				for (const { run, vehicleId, stopId } of observations) {
+					const uid = courseOf(run);
+					const course = uid === undefined ? undefined : active.get(uid);
+					if (uid === undefined || course === undefined) continue;
+
+					const departsAt = course.midnight + course.departure;
+					const arrivesAt = course.midnight + course.arrival;
+					if (nowSeconds < departsAt - HISTORY_OBSERVATION_SLACK || nowSeconds > arrivesAt + HISTORY_OBSERVATION_SLACK)
+						continue;
+
+					// Revu après plus d'une fenêtre d'absence, il repart d'une nouvelle présence : c'est ce qui
+					// départage, pendant une relève, celui qui arrive de celui qui reste en rade.
+					const onCourse = live.get(uid) ?? new Map<string, { since: number; at: number }>();
+					const previous = onCourse.get(vehicleId);
+					const since =
+						previous !== undefined && nowSeconds - previous.at <= HISTORY_LIVE_WINDOW ? previous.since : nowSeconds;
+					onCourse.set(vehicleId, { since, at: nowSeconds });
+					live.set(uid, onCourse);
+
+					const key = `${uid}|${vehicleId}`;
+					const written = vehicleWrites.get(key);
+					if (
+						written !== undefined &&
+						written.stopId === stopId &&
+						nowSeconds - written.at < HISTORY_WRITE_INTERVAL &&
+						!(written.at < departsAt && nowSeconds >= departsAt)
+					)
+						continue;
+					statements.upsertVehicle.run(uid, vehicleId, nowSeconds, stopId);
+					if (stopId !== null && stopId !== written?.stopId) recordStop(gtfs, stopId);
+					vehicleWrites.set(key, { at: nowSeconds, stopId });
+				}
+			},
+		),
+
+		/**
+		 * Les courses qui annoncent un écart à l'horaire, à ce relevé des trip updates : partie, une course
+		 * qui le fait roule (cf. `deviatesFromSchedule`).
+		 */
+		observeRealtime: write("realtime observation", (runs: readonly ServiceRun[], nowSeconds: number) => {
+			for (const run of runs) {
+				const uid = courseOf(run);
+				const course = uid === undefined ? undefined : active.get(uid);
+				if (uid === undefined || course === undefined || course.midnight + course.departure > nowSeconds) continue;
+
+				liveRealtime.set(uid, nowSeconds);
+				const written = realtimeWrites.get(uid);
+				if (written !== undefined && nowSeconds - written < HISTORY_WRITE_INTERVAL) continue;
+				statements.setRealtime.run(nowSeconds, nowSeconds, uid);
+				realtimeWrites.set(uid, nowSeconds);
+			}
+		}),
+
+		/**
+		 * Les courses constatées non honorées, telles que le module les tient (cf. `useMissedTrips`). Chacune
+		 * se rattache par ce qu'elle était au GTFS à son constat, et non par le GTFS chargé. Un constat que
+		 * le module a oublié depuis reste écrit : la course a bel et bien manqué un temps — ce qu'on a vu
+		 * rouler l'emporte à la lecture (cf. {@link CourseStatus}).
+		 */
+		recordMisses: write("missed trips", (missed: readonly (MissedTrip & { restoredAt: number | null })[]) => {
+			for (const trip of missed) {
+				const uid = ensureCourse(staticGtfs.data, trip.date, trip.tripId, trip.schedule);
+				if (uid === undefined) continue;
+				const state = `${trip.reason}|${trip.detectedAt}|${trip.restoredAt}`;
+				if (missWrites.get(uid) === state) continue;
+				statements.upsertMiss.run(uid, trip.reason, trip.detectedAt, trip.restoredAt);
+				missWrites.set(uid, state);
+			}
+		}),
+
+		/**
+		 * Les courses annulées par une modification, au dernier état avant leur départ : une modification
+		 * saisie, retirée ou qui expire change celles qui sont à venir, jamais celles qui sont parties.
+		 */
+		recordCancellations: write(
+			"cancellations",
+			(isCancelled: (tripId: string, midnight: number) => boolean, nowSeconds: number) => {
+				for (const course of active.values()) {
+					if (course.midnight + course.departure <= nowSeconds) continue;
+					const cancelled = isCancelled(course.tripId, course.midnight);
+					if (cancelled === course.cancelled) continue;
+					statements.setCancelled.run(cancelled ? 1 : 0, course.uid);
+					course.cancelled = cancelled;
+				}
+			},
+		),
+
+		/** Les journées de l'historique, AAAAMMJJ, de la plus ancienne à la plus récente. */
+		dates(): string[] {
+			return (statements.dates.all() as { service_date: string }[]).map((row) => row.service_date);
+		},
+
+		/**
+		 * Une journée de l'historique vue d'une ligne — à défaut, de la première du réseau. `undefined` pour
+		 * une journée qu'il n'a pas inscrite.
+		 */
+		day(date: string, routeId: string | null, nowSeconds: number): HistoryDay | undefined {
+			const day = statements.day.get(date) as { midnight: number } | undefined;
+			if (day === undefined) return undefined;
+			const { midnight } = day;
+
+			const lines = (statements.dayLines.all(date) as LineRow[])
+				.map((row) => ({
+					routeId: row.route_id,
+					name: row.name,
+					color: row.color,
+					textColor: row.text_color,
+					sortOrder: row.sort_order,
+				}))
+				.sort(compareLines);
+			const line = lines.find((entry) => entry.routeId === routeId) ?? lines[0];
+			if (line === undefined) return { date, midnight, lines, routeId: null, courses: [] };
+
+			const scope: SQLInputValue[] = [date, line.routeId];
+			const names = new Map(
+				(statements.stopNames.all(date) as { stop_id: string; name: string }[]).map((row) => [row.stop_id, row.name]),
+			);
+			const vehicles = new Map<number, VehicleRow[]>();
+			for (const row of lineStatements.vehicles.all(...scope) as VehicleRow[]) {
+				const list = vehicles.get(row.course_uid) ?? [];
+				list.push(row);
+				vehicles.set(row.course_uid, list);
+			}
+			const misses = new Map((lineStatements.misses.all(...scope) as MissRow[]).map((row) => [row.course_uid, row]));
+
+			const courses = (lineStatements.courses.all(...scope) as CourseRow[]).map((row): HistoryCourse => {
+				const departsAt = midnight + row.departure;
+				const arrivesAt = midnight + row.arrival;
+				const seen = vehicles.get(row.course_uid) ?? [];
+				const miss = misses.get(row.course_uid);
+				const cancellation: CourseCancellation | null =
+					row.cancelled === 1
+						? { cause: "modification" }
+						: miss !== undefined
+							? { cause: "missed", reason: miss.reason, detectedAt: miss.detected_at, restoredAt: miss.restored_at }
+							: null;
+
+				// Dans l'ordre où ils l'ont prise une fois partie : un véhicule qui en relaie un autre tombé en
+				// rade vient après lui. Ceux qui ne l'ont qu'attendue à son terminus passent devant.
+				const stopName = (stopId: string | null) => (stopId === null ? null : (names.get(stopId) ?? stopId));
+				const legs = seen
+					.map(
+						(vehicle): CourseVehicle => ({
+							vehicleId: vehicle.vehicle_id,
+							firstSeenAt: vehicle.first_seen_at,
+							lastSeenAt: vehicle.last_seen_at,
+							firstStop: stopName(vehicle.first_stop_id),
+							lastStop: stopName(vehicle.last_stop_id),
+							rode: vehicle.last_seen_at >= departsAt,
+						}),
+					)
+					.sort(
+						(a, b) =>
+							Number(a.rode) - Number(b.rode) ||
+							Math.max(a.firstSeenAt, departsAt) - Math.max(b.firstSeenAt, departsAt) ||
+							a.lastSeenAt - b.lastSeenAt,
+					);
+				const rode = legs.filter((vehicle) => vehicle.rode);
+
+				// Celui qu'on voit sur la course en ce moment ; deux le temps d'une relève, et c'est alors celui
+				// qui vient d'arriver qui la porte — l'autre est en rade.
+				const liveVehicle = [...(live.get(row.course_uid) ?? [])]
+					.filter(([, presence]) => nowSeconds - presence.at <= HISTORY_LIVE_WINDOW)
+					.sort(([, a], [, b]) => b.since - a.since)[0]?.[0];
+				// Le SAE publie encore un moment, avec leur retard, des courses arrivées : un écart à l'horaire ne
+				// dit qu'une course roule en ce moment que jusqu'à son arrivée théorique. Au-delà, seul un
+				// véhicule qui la porte encore le dit.
+				const realtimeAt = liveRealtime.get(row.course_uid);
+				const liveRealtimeSeen =
+					realtimeAt !== undefined && nowSeconds - realtimeAt <= HISTORY_LIVE_WINDOW * 2 && nowSeconds < arrivesAt;
+				const departed = departsAt <= nowSeconds;
+				const realtimeSeen = row.realtime_from !== null;
+
+				let status: CourseStatus;
+				let vehicleId: string | null = null;
+				if (departed && (liveVehicle !== undefined || liveRealtimeSeen)) {
+					status = "running";
+					vehicleId = liveVehicle ?? rode.at(-1)?.vehicleId ?? null;
+				} else if (rode.length > 0 || realtimeSeen) {
+					// Vue rouler mais plus en ce moment : réalisée une fois l'heure d'arrivée passée ; en cours
+					// d'ici là — le SAE perd des véhicules qui roulent bel et bien.
+					status = nowSeconds < arrivesAt ? "running" : "done";
+					// Celui qui l'a menée à son terme.
+					vehicleId = rode.at(-1)?.vehicleId ?? null;
+				} else if (
+					cancellation !== null &&
+					(cancellation.cause === "modification" || cancellation.restoredAt === null)
+				) {
+					status = "cancelled";
+				} else if (nowSeconds < arrivesAt) {
+					status = "planned";
+					// Le véhicule qui l'attend à son terminus, s'il y en a un.
+					vehicleId = liveVehicle ?? [...legs].sort((a, b) => b.lastSeenAt - a.lastSeenAt)[0]?.vehicleId ?? null;
+				} else {
+					status = "unobserved";
+				}
+
+				return {
+					courseId: row.course_uid,
+					tripId: row.trip_id,
+					routeId: row.route_id,
+					directionId: row.direction_id,
+					blockId: row.block_id,
+					origin: names.get(row.origin_stop_id) ?? row.origin_stop_id,
+					destination: names.get(row.destination_stop_id) ?? row.destination_stop_id,
+					departure: row.departure,
+					arrival: row.arrival,
+					status,
+					vehicleId,
+					vehicles: legs,
+					cancellation,
+					realtimeSeen,
+				};
+			});
+
+			return { date, midnight, lines, routeId: line.routeId, courses };
+		},
+	};
+}
+
+export type ServiceHistory = ReturnType<typeof useServiceHistory>;
+
+/** La clé d'une course d'un GTFS à l'autre (cf. `courseKey`). */
+function keyOf(schedule: MissedTripSchedule): string {
+	return courseKey(schedule.routeId, schedule.directionId, schedule.departure.stopId, schedule.departure.time);
+}
+
+/** Dans l'ordre du réseau (`route_sort_order`), puis par nom — les nombres comparés comme tels. */
+function compareLines(a: HistoryLine, b: HistoryLine): number {
+	const rankA = a.sortOrder ?? Number.POSITIVE_INFINITY;
+	const rankB = b.sortOrder ?? Number.POSITIVE_INFINITY;
+	if (rankA !== rankB) return rankA < rankB ? -1 : 1;
+	return a.name.localeCompare(b.name, "fr", { numeric: true });
+}
+
+function migrate(db: DatabaseSync) {
+	const { user_version: version } = db.prepare("PRAGMA user_version").get() as { user_version: number };
+
+	for (let index = version; index < MIGRATIONS.length; index += 1) {
+		db.exec("BEGIN");
+		try {
+			db.exec(MIGRATIONS[index] as string);
+			db.exec(`PRAGMA user_version = ${index + 1}`);
+			db.exec("COMMIT");
+		} catch (cause) {
+			db.exec("ROLLBACK");
+			throw cause;
+		}
+	}
+}

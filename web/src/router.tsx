@@ -7,6 +7,7 @@ import { TABS as MISSED_TRIP_TABS, MissedTripsPage, type MissedTripTab } from "@
 import { ModificationsPage, type ModificationTab, TABS } from "@/pages/modifications/modifications-page";
 import { StopEditorPage } from "@/pages/stops/stop-editor-page";
 import { StopsPage } from "@/pages/stops/stops-page";
+import { TimelinePage, ZOOMS } from "@/pages/timeline/timeline-page";
 
 const rootRoute = createRootRoute({ component: AppShell });
 
@@ -160,6 +161,31 @@ export const missedTripsRoute = createRoute({
 	component: MissedTripsPage,
 });
 
+export const timelineRoute = createRoute({
+	getParentRoute: () => rootRoute,
+	path: "/timeline",
+	validateSearch: (
+		search: Record<string, unknown>,
+	): {
+		/** La journée de service, « AAAA-MM-JJ » ; aujourd'hui par défaut. */
+		date?: string;
+		/** La ligne ; la première du réseau par défaut. */
+		line?: string;
+		/** L'échelle de la frise, de 0 (serrée) à 2 (large) ; 1 par défaut. */
+		zoom?: number;
+	} =>
+		defined({
+			date: typeof search.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(search.date) ? search.date : undefined,
+			line: text(search.line),
+			zoom: zoomOf(integer(search.zoom)),
+		}),
+	component: TimelinePage,
+});
+
+/** Une échelle de la frise qui existe, et qui n'est pas celle par défaut. */
+const zoomOf = (zoom: number | undefined) =>
+	zoom !== undefined && zoom !== 1 && zoom < ZOOMS.length ? zoom : undefined;
+
 const routeTree = rootRoute.addChildren([
 	indexRoute,
 	alertsRoute,
@@ -170,6 +196,7 @@ const routeTree = rootRoute.addChildren([
 	newStopRoute,
 	stopRoute,
 	missedTripsRoute,
+	timelineRoute,
 ]);
 
 /** La racine de l'interface telle que le navigateur la voit — « /gtfs-rt/tcar/admin » derrière le proxy. */

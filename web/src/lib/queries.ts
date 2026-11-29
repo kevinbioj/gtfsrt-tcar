@@ -17,6 +17,7 @@ import type {
 	RouteDto,
 	StatusDto,
 	StopReferencesDto,
+	TimelineDto,
 } from "@dto";
 import { keepPreviousData, queryOptions, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -39,6 +40,7 @@ export const keys = {
 	stopReferences: ["stop-references"] as const,
 	allStops: ["stops", "all"] as const,
 	missedTrips: ["missed-trips"] as const,
+	timeline: (date: string | null, routeId: string | null) => ["timeline", date ?? "", routeId ?? ""] as const,
 };
 
 export function useStatus() {
@@ -153,6 +155,25 @@ export function useMissedTrips() {
 		queryKey: keys.missedTrips,
 		queryFn: () => api<MissedTripsDto>("/missed-trips"),
 		refetchInterval: 30_000,
+	});
+}
+
+/**
+ * Une journée de l'historique des voitures, vue d'une ligne (`null` : aujourd'hui, la première ligne).
+ * Celle du jour se relit au fil des relevés ; une journée passée ne bouge plus, mais une ligne qu'on
+ * change garde la précédente à l'écran le temps d'arriver.
+ */
+export function useTimeline(date: string | null, routeId: string | null, live: boolean) {
+	return useQuery({
+		queryKey: keys.timeline(date, routeId),
+		queryFn: () => {
+			const query = new URLSearchParams();
+			if (date !== null) query.set("date", date);
+			if (routeId !== null) query.set("routeId", routeId);
+			return api<TimelineDto>(`/timeline?${query}`);
+		},
+		refetchInterval: live ? 30_000 : false,
+		placeholderData: keepPreviousData,
 	});
 }
 

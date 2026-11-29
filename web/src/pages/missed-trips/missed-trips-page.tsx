@@ -113,7 +113,7 @@ export function MissedTripsPage() {
 		<>
 			<PageHeader
 				title="Courses supp."
-				description="Courses du jour parties depuis plus de 5 min sans véhicule ni avance-retard, ou absentes du SAE : elles sont publiées supprimées. Un rétablissement ne vaut que pour aujourd'hui."
+				description="Tableau des courses de la journée identifiées comme étant supprimées selon les données en temps réel. ATTENTION : reset à minuit !"
 			>
 				<Button variant="outline" size="lg" disabled={groups.length === 0} onClick={() => downloadCsv(groups)}>
 					<DownloadIcon data-icon="inline-start" />
