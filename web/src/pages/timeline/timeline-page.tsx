@@ -412,7 +412,9 @@ function CourseBox({
 	const riders = ridersOf(course);
 	const legs = foreign || riders.length < 2 ? null : legsOf(course, riders, midnight);
 	return (
-		<Tooltip>
+		// L'infobulle ne retient pas la souris : elle se ferme dès qu'on quitte la case, et laisse passer le
+		// survol aux cases qu'elle recouvre — on balaie la frise sans qu'elle s'interpose.
+		<Tooltip disableHoverableContent>
 			<TooltipTrigger asChild>
 				<button
 					type="button"
@@ -443,7 +445,7 @@ function CourseBox({
 							))}
 				</button>
 			</TooltipTrigger>
-			<TooltipContent side="top" className="max-w-sm flex-col items-start gap-1 py-2 text-left">
+			<TooltipContent side="top" className="pointer-events-none max-w-sm flex-col items-start gap-1 py-2 text-left">
 				<CourseDetails course={course} line={line} />
 			</TooltipContent>
 		</Tooltip>
