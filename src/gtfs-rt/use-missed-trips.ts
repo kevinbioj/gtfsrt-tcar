@@ -13,8 +13,34 @@ import type { StaticGtfs, TripStop } from "./use-static-gtfs.js";
  */
 export type MissedReason = "absent" | "ghost";
 
-/** Une course constatée non honorée : sa journée de service, le motif, et quand on l'a constaté. */
-export type MissedTrip = { tripId: string; date: string; reason: MissedReason; detectedAt: number };
+/** Un arrêt de l'horaire théorique : son quai, et son heure en secondes depuis le minuit de la journée de service. */
+export type ScheduledStop = { stopId: string; time: number };
+
+/**
+ * Ce qu'était la course au GTFS quand on l'a constatée non honorée : sa ligne, son sens, la voiture qui
+ * la portait (`block_id`, « TCAR:01-03 » ; `null` sans elle), ses départ et arrivée théoriques. Le
+ * constat s'y tient jusqu'au bout de la journée : un GTFS rechargé qui renumérote ses voitures, décale
+ * la course ou ne la décrit plus n'y change rien.
+ */
+export type MissedTripSchedule = {
+	routeId: string;
+	directionId: number;
+	blockId: string | null;
+	departure: ScheduledStop;
+	arrival: ScheduledStop;
+};
+
+/**
+ * Une course constatée non honorée : sa journée de service, le motif, quand on l'a constaté, et ce
+ * qu'elle était alors au GTFS.
+ */
+export type MissedTrip = {
+	tripId: string;
+	date: string;
+	reason: MissedReason;
+	detectedAt: number;
+	schedule: MissedTripSchedule;
+};
 
 /**
  * Version des preuves de circulation (`served`). Celles d'une autre version sont jetées à la relecture
@@ -33,6 +59,14 @@ export type MissedTripsState = {
 	missed: [string, MissedTrip][];
 	/** Les courses que l'exploitant a rétablies, et quand. */
 	restored: [string, number][];
+};
+
+/**
+ * L'état tel qu'il se relit sur disque : les constats d'avant `schedule` n'en portent pas — le module
+ * le reprend du GTFS au démarrage (cf. {@link useMissedTrips}).
+ */
+export type RestoredMissedTripsState = Omit<MissedTripsState, "missed"> & {
+	missed: [string, Omit<MissedTrip, "schedule"> & { schedule?: MissedTripSchedule }][];
 };
 
 /**
@@ -82,9 +116,14 @@ const VEHICLE_FEED_SILENCE = 60;
  * course que le SAE a cessé de publier ne se constate pas deux fois, et une course qui manque ne
  * passe pas entre les mailles parce que le producteur redémarrait.
  */
-export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: MissedTripsState) {
+export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: RestoredMissedTripsState) {
 	const served = new Set(restored?.served ?? []);
-	const missed = new Map(restored?.missed ?? []);
+	const missed = new Map<string, MissedTrip>();
+	// Un constat d'avant `schedule` le reprend du GTFS chargé ; celui que ce GTFS ne décrit plus est oublié.
+	for (const [run, trip] of restored?.missed ?? []) {
+		const schedule = trip.schedule ?? scheduleOf(staticGtfs.data, trip.tripId);
+		if (schedule !== undefined) missed.set(run, { ...trip, schedule });
+	}
 	const restoredAt = new Map(restored?.restored ?? []);
 	/** Le dernier relevé exploitable du flux des positions SAE, en secondes epoch. */
 	let vehicleFeedAt: number | undefined;
@@ -97,21 +136,22 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Miss
 
 	/**
 	 * Oublie les journées révolues : tout ce qui date d'avant-hier, et les courses de la veille arrivées
-	 * depuis plus de {@link FINISHED_TRIP_RETENTION} — elles ont quitté le feed.
+	 * depuis plus de {@link FINISHED_TRIP_RETENTION} — elles ont quitté le feed. Un constat se juge sur
+	 * l'arrivée qu'il a retenue, le reste sur celle du GTFS chargé.
 	 */
 	const prune = (nowSeconds: number) => {
 		const gtfs = staticGtfs.data;
 		const [yesterday, today] = serviceDays(gtfs, [-1, 0]) as [ServiceDay, ServiceDay];
-		const keeps = (run: string) => {
-			const { tripId, date } = splitRun(run);
+		const keeps = (run: string, arrival = gtfs.tripArrivals.get(splitRun(run).tripId)) => {
+			const { date } = splitRun(run);
 			if (date === today.date) return true;
 			if (date !== yesterday.date) return false;
-			const arrival = gtfs.tripArrivals.get(tripId);
 			return arrival !== undefined && yesterday.midnight + arrival + FINISHED_TRIP_RETENTION >= nowSeconds;
 		};
 		for (const run of served) if (!keeps(run)) served.delete(run);
-		for (const run of missed.keys()) if (!keeps(run)) missed.delete(run);
-		for (const run of restoredAt.keys()) if (!keeps(run)) restoredAt.delete(run);
+		for (const [run, trip] of missed) if (!keeps(run, trip.schedule.arrival.time)) missed.delete(run);
+		for (const run of restoredAt.keys())
+			if (!keeps(run, missed.get(run)?.schedule.arrival.time)) restoredAt.delete(run);
 	};
 
 	/** La course est-elle partie, d'après l'horaire théorique ? */
@@ -230,7 +270,9 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Miss
 						const reason: MissedReason = present.has(run) ? "ghost" : "absent";
 						// Sans véhicule mis à jour, celle-là reste à juger : elle le sera au retour du flux.
 						if (reason === "ghost" && ghostsPaused) continue;
-						const trip: MissedTrip = { tripId, date, reason, detectedAt: nowSeconds };
+						const schedule = scheduleOf(gtfs, tripId);
+						if (schedule === undefined) continue;
+						const trip: MissedTrip = { tripId, date, reason, detectedAt: nowSeconds, schedule };
 						missed.set(run, trip);
 						detected.push(trip);
 					}
@@ -274,7 +316,7 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Miss
 			let ongoing = 0;
 			let restored = 0;
 			let suspended = 0;
-			for (const [run, { tripId, date }] of missed) {
+			for (const [run, { date, schedule }] of missed) {
 				if (served.has(run)) continue;
 				if (restoredAt.has(run)) {
 					restored += 1;
@@ -286,8 +328,7 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Miss
 				}
 				cancelled += 1;
 				const midnight = days.find((day) => day.date === date)?.midnight;
-				const arrival = staticGtfs.data.tripArrivals.get(tripId);
-				if (midnight !== undefined && arrival !== undefined && midnight + arrival >= nowSeconds) ongoing += 1;
+				if (midnight !== undefined && midnight + schedule.arrival.time >= nowSeconds) ongoing += 1;
 			}
 			return { cancelled, ongoing, restored, suspended };
 		},
@@ -321,6 +362,28 @@ export function deviatesFromSchedule(
 	}
 
 	return false;
+}
+
+/**
+ * Ce que le GTFS dit de la course, tel qu'un constat le retient (cf. {@link MissedTripSchedule}) ;
+ * `undefined` pour une course qu'il ne décrit pas, ou sans horaire.
+ */
+export function scheduleOf(gtfs: StaticGtfs, tripId: string): MissedTripSchedule | undefined {
+	const meta = gtfs.trips.get(tripId);
+	const stops = gtfs.tripStopSequences.get(tripId);
+	const first = stops?.[0];
+	const last = stops?.at(-1);
+	const departure = gtfs.tripDepartures.get(tripId);
+	const arrival = gtfs.tripArrivals.get(tripId);
+	if (meta === undefined || first === undefined || last === undefined) return undefined;
+	if (departure === undefined || arrival === undefined) return undefined;
+	return {
+		routeId: meta.routeId,
+		directionId: meta.directionId,
+		blockId: meta.blockId === "" ? null : meta.blockId,
+		departure: { stopId: first.stopId, time: departure },
+		arrival: { stopId: last.stopId, time: arrival },
+	};
 }
 
 /** La course et la journée de service d'une clé `tripRun` — l'identifiant de course porte lui-même des « : ». */

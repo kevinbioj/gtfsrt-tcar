@@ -305,6 +305,11 @@ export function adminRoutes(deps: AdminDependencies): Hono {
 	 * Les courses non honorées de la journée, ligne par ligne puis sens par sens : celles publiées
 	 * supprimées comme celles que l'exploitant a rétablies. Une course qui a fini par rouler — un
 	 * véhicule rattaché en retard — n'y figure plus.
+	 *
+	 * Chacune se montre telle que le GTFS la décrivait à son constat — ligne, sens, voiture, départ et
+	 * arrivée (cf. `MissedTripSchedule`) : un GTFS rechargé depuis ne la renumérote ni ne la fait
+	 * disparaître. Il ne fournit plus que les noms d'arrêts, et l'arrêt de référence tant qu'il décrit
+	 * encore la course à l'identique.
 	 */
 	admin.get("/api/missed-trips", (c) => {
 		const gtfs = deps.gtfs.data;
@@ -316,47 +321,51 @@ export function adminRoutes(deps: AdminDependencies): Hono {
 		// La veille d'abord — ses courses d'après minuit sont parties avant celles du jour —, puis par départ.
 		const missed = deps.missedTrips
 			.list()
-			.sort(
-				(a, b) =>
-					a.date.localeCompare(b.date) ||
-					(gtfs.tripDepartures.get(a.tripId) ?? 0) - (gtfs.tripDepartures.get(b.tripId) ?? 0),
-			);
+			.sort((a, b) => a.date.localeCompare(b.date) || a.schedule.departure.time - b.schedule.departure.time);
+		// Un quai que le GTFS rechargé ne connaît plus se montre par son code.
+		const stopName = (stopId: string) => gtfs.stopNames.get(stopId) ?? stopId;
 		for (const trip of missed) {
-			const meta = gtfs.trips.get(trip.tripId);
-			const departure = gtfs.tripDepartures.get(trip.tripId);
-			const arrival = gtfs.tripArrivals.get(trip.tripId);
-			// Une course que le GTFS rechargé ne décrit plus n'a plus rien à montrer.
-			if (meta === undefined || departure === undefined || arrival === undefined) continue;
-
-			const schedule = gtfs.tripStopSequences.get(trip.tripId) ?? [];
-			const stopName = (stopId: string | undefined) =>
-				stopId === undefined ? "?" : (gtfs.stopNames.get(stopId) ?? stopId);
+			const { routeId, directionId, blockId, departure, arrival } = trip.schedule;
+			const midnight = days.find(({ date }) => date === trip.date)?.midnight ?? 0;
+			const finished = midnight + arrival.time < now;
 
 			// Le dernier arrêt dont l'heure théorique est passée : la course est partie (cf.
-			// `MISSED_TRIP_GRACE`), son premier arrêt l'est donc toujours.
-			const midnight = days.find(({ date }) => date === trip.date)?.midnight ?? 0;
-			const passed = schedule.findLast(({ arrival }) => midnight + arrival <= now) ?? schedule[0];
+			// `MISSED_TRIP_GRACE`), son premier arrêt l'est donc toujours. L'horaire du GTFS chargé ne vaut
+			// que s'il part et arrive comme au constat ; sinon, le départ — ou le terminus, une fois arrivée.
+			const stops = gtfs.tripStopSequences.get(trip.tripId);
+			const sameTrip =
+				stops?.[0]?.stopId === departure.stopId &&
+				stops.at(-1)?.stopId === arrival.stopId &&
+				gtfs.tripDepartures.get(trip.tripId) === departure.time &&
+				gtfs.tripArrivals.get(trip.tripId) === arrival.time;
+			const passed = sameTrip ? (stops.findLast((stop) => midnight + stop.arrival <= now) ?? stops[0]) : undefined;
+			const reference =
+				passed !== undefined
+					? { name: stopName(passed.stopId), time: passed.arrival }
+					: finished
+						? { name: stopName(arrival.stopId), time: arrival.time }
+						: { name: stopName(departure.stopId), time: departure.time };
 
-			const directions = byLine.get(meta.routeId) ?? new Map<number, MissedTripDto[]>();
-			const trips = directions.get(meta.directionId) ?? [];
+			const directions = byLine.get(routeId) ?? new Map<number, MissedTripDto[]>();
+			const trips = directions.get(directionId) ?? [];
 			trips.push({
 				run: trip.run,
 				tripId: trip.tripId,
 				// « TCAR:01-03 » se lit « 01-03 ».
-				vehicle: meta.blockId === "" ? null : meta.blockId.slice(meta.blockId.indexOf(":") + 1),
-				directionId: meta.directionId,
-				origin: stopName(schedule?.[0]?.stopId),
-				destination: stopName(schedule?.at(-1)?.stopId),
-				departure,
-				arrival,
-				reference: { name: stopName(passed?.stopId), time: passed?.arrival ?? departure },
-				finished: midnight + arrival < now,
+				vehicle: blockId === null ? null : blockId.slice(blockId.indexOf(":") + 1),
+				directionId,
+				origin: stopName(departure.stopId),
+				destination: stopName(arrival.stopId),
+				departure: departure.time,
+				arrival: arrival.time,
+				reference,
+				finished,
 				reason: trip.reason,
 				detectedAt: trip.detectedAt,
 				restoredAt: trip.restoredAt,
 			});
-			directions.set(meta.directionId, trips);
-			byLine.set(meta.routeId, directions);
+			directions.set(directionId, trips);
+			byLine.set(routeId, directions);
 		}
 
 		const lines = [...byLine]
@@ -388,7 +397,10 @@ export function adminRoutes(deps: AdminDependencies): Hono {
 		const run = c.req.param("run");
 		const { tripId, date } = splitRun(run);
 		const midnight = serviceDays(deps.gtfs.data, [-1, 0]).find((day) => day.date === date)?.midnight;
-		const arrival = deps.gtfs.data.tripArrivals.get(tripId);
+		// L'arrivée retenue au constat, à défaut celle du GTFS chargé (cf. `MissedTripSchedule`).
+		const arrival =
+			deps.missedTrips.list().find((trip) => trip.run === run)?.schedule.arrival.time ??
+			deps.gtfs.data.tripArrivals.get(tripId);
 		if (midnight !== undefined && arrival !== undefined && midnight + arrival < nowSeconds())
 			return c.json({ code: 409, message: "Cette course est terminée : il n'y a plus rien à rétablir." }, 409);
 

@@ -1,7 +1,13 @@
 import { readFileSync, writeFileSync } from "node:fs";
 
 import type { LineLock } from "./gtfs-rt/use-line-locks.js";
-import { type MissedTrip, type MissedTripsState, SERVED_VERSION } from "./gtfs-rt/use-missed-trips.js";
+import {
+	type MissedTrip,
+	type MissedTripSchedule,
+	type RestoredMissedTripsState,
+	type ScheduledStop,
+	SERVED_VERSION,
+} from "./gtfs-rt/use-missed-trips.js";
 import type { TrackedVehicle } from "./gtfs-rt/use-movement-tracker.js";
 import type { RememberedRun } from "./gtfs-rt/use-stop-time-memory.js";
 import type { LocatedVehicle } from "./gtfs-rt/use-vehicle-locator.js";
@@ -34,9 +40,10 @@ export type ProducerState = {
 	stopTimes: [string, RememberedRun][];
 	/**
 	 * Les courses vues rouler, celles vues manquer, et celles que l'exploitant a rétablies (cf.
-	 * `useMissedTrips`). Le module oublie lui-même les journées révolues.
+	 * `useMissedTrips`). Le module oublie lui-même les journées révolues. Les constats d'un état
+	 * antérieur n'y portent pas ce qu'était la course au GTFS : le module le reprend au démarrage.
 	 */
-	missedTrips: MissedTripsState;
+	missedTrips: RestoredMissedTripsState;
 };
 
 /**
@@ -141,7 +148,7 @@ function entriesOf<T>(value: unknown, isValid: (payload: unknown) => payload is 
 }
 
 /** Ce que le module des courses non honorées retenait, ce qui ne tient pas la route en moins. */
-function missedTripsOf(value: unknown): MissedTripsState {
+function missedTripsOf(value: unknown): RestoredMissedTripsState {
 	if (!isObject(value)) return { servedVersion: SERVED_VERSION, served: [], missed: [], restored: [] };
 	// Des preuves d'une autre version ne prouvent rien (cf. `SERVED_VERSION`) : le premier relevé les refait.
 	const served = value.servedVersion === SERVED_VERSION && Array.isArray(value.served) ? value.served : [];
@@ -205,8 +212,21 @@ function isRememberedRun(payload: unknown): payload is RememberedRun {
 	});
 }
 
-function isMissedTrip(payload: unknown): payload is MissedTrip {
+/** Un constat, `schedule` en moins pour ceux d'un état antérieur (cf. `RestoredMissedTripsState`). */
+function isMissedTrip(payload: unknown): payload is Omit<MissedTrip, "schedule"> & { schedule?: MissedTripSchedule } {
 	if (!isObject(payload)) return false;
 	if (typeof payload.tripId !== "string" || typeof payload.date !== "string") return false;
+	if (payload.schedule !== undefined && !isMissedTripSchedule(payload.schedule)) return false;
 	return (payload.reason === "absent" || payload.reason === "ghost") && typeof payload.detectedAt === "number";
+}
+
+function isMissedTripSchedule(payload: unknown): payload is MissedTripSchedule {
+	if (!isObject(payload)) return false;
+	if (typeof payload.routeId !== "string" || typeof payload.directionId !== "number") return false;
+	if (payload.blockId !== null && typeof payload.blockId !== "string") return false;
+	return isScheduledStop(payload.departure) && isScheduledStop(payload.arrival);
+}
+
+function isScheduledStop(payload: unknown): payload is ScheduledStop {
+	return isObject(payload) && typeof payload.stopId === "string" && typeof payload.time === "number";
 }

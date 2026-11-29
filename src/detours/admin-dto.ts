@@ -443,15 +443,19 @@ export type MissedTripDto = {
 	tripId: string;
 	/**
 	 * Le numéro de la voiture qui porte la course, ligne et rang (« 01-03 » : la voiture 03 de F1), lu
-	 * dans le `block_id` du GTFS sans le préfixe du réseau ; `null` quand le GTFS n'en donne pas.
+	 * dans le `block_id` du GTFS au constat, sans le préfixe du réseau ; `null` quand le GTFS n'en
+	 * donnait pas.
 	 */
 	vehicle: string | null;
 	directionId: number;
-	/** Les terminus de départ et d'arrivée, tels que le GTFS les nomme. */
+	/**
+	 * Les terminus de départ et d'arrivée retenus au constat, tels que le GTFS chargé les nomme — par leur
+	 * code s'il ne les connaît plus.
+	 */
 	origin: string;
 	destination: string;
 	/**
-	 * Départ et arrivée théoriques, en secondes depuis le minuit de la journée de service — au-delà de
+	 * Départ et arrivée théoriques retenus au constat, en secondes depuis le minuit de la journée de service — au-delà de
 	 * 24 h pour une course de la veille qui roule après minuit, comme le GTFS l'écrit.
 	 */
 	departure: number;
