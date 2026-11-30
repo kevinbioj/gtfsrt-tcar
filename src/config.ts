@@ -73,9 +73,20 @@ export const NON_REALTIME_TRIPS = new Map<string, (trip: NonRealtimeCandidate) =
 ]);
 
 export const PORT = 3000;
-/** Source des positions et des courses : le GTFS-RT du SAE, compact et gzippé (~7 Ko). */
+/**
+ * Source des positions et des courses : le GTFS-RT du SAE tiré de la même table que le SIRI-Lite
+ * ({@link VEHICLE_MONITORING_URL}), une entité par course et non par véhicule (~25 Ko, cf.
+ * `currentVehicleRecords`).
+ *
+ * Pas `vehicle-tc-tr/download`, qui en est un dérivé corrompu : quand le SAE prête la même course à
+ * deux véhicules — un bus en retard rattrapé par celui de derrière, deux lignes sur un tronc commun —,
+ * il en publie l'identifiant de l'un avec la position et le quai de l'autre. Mesuré le 2026-11-30 :
+ * 148 relevés sur 737 s'écartaient de la position que le SIRI-Lite donne au même véhicule à la même
+ * seconde, jusqu'à 475 m ; aucun sur 4 205 pour celui-ci. Il est en outre rafraîchi toutes les dix
+ * secondes, là où l'autre ne bouge que deux fois par minute.
+ */
 export const VEHICLE_POSITIONS_URL =
-	"https://api.mrn.cityway.fr/dataflow/vehicle-tc-tr/download?provider=TCAR&dataFormat=GTFS-RT";
+	"https://api.mrn.cityway.fr/dataflow/realtime/vehicle-monitoring?provider=TCAR&dataFormat=GTFS-RT";
 /** Rafraîchissement des positions, relevés TCAR comme réseaux relayés. */
 export const VEHICLE_POSITIONS_INTERVAL = Temporal.Duration.from({ seconds: 10 }).total("milliseconds");
 /**
@@ -87,6 +98,12 @@ export const VEHICLE_POSITIONS_INTERVAL = Temporal.Duration.from({ seconds: 10 }
 export const VEHICLE_MONITORING_URL =
 	"https://api.mrn.cityway.fr/dataflow/realtime/vehicle-monitoring?provider=TCAR&dataFormat=SIRI-LITE";
 export const VEHICLE_MONITORING_INTERVAL = Temporal.Duration.from({ minutes: 5 }).total("milliseconds");
+/**
+ * Les trip updates du SAE. `realtime/stop-monitoring` en est la source, 20 s plus fraîche en médiane
+ * (mesuré le 2026-11-30), mais sans compression : ~180 Ko par relevé contre ~110 Ko ici, soit
+ * ~290 Mo de plus par jour. Ses rangs d'arrêt sont aussi ceux du SAE, son `delay` compté sur sa grille,
+ * et son `Last-Modified` ne suit pas son contenu. Celui-ci a les rangs du GTFS publié, et pas de `delay`.
+ */
 export const TRIP_UPDATES_URL =
 	"https://api.mrn.cityway.fr/dataflow/horaire-tc-tr/download?provider=TCAR&dataFormat=GTFS-RT";
 /** Rafraîchissement des trip updates, TCAR comme réseaux relayés. */

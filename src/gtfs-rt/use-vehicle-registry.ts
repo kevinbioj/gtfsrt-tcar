@@ -95,6 +95,40 @@ export function useVehicleRegistry(restored: Iterable<readonly [string, Register
 		},
 
 		/**
+		 * Le véhicule publié sur cette course de cette journée, hormis `except`, ou `undefined` si aucun
+		 * ne l'est. Seule compte une entrée encore émise (cf. {@link publishable}) : un véhicule sorti du
+		 * feed ne tient plus rien.
+		 */
+		holderOf(tripId: string, startDate: string, except: string, nowSeconds: number): string | undefined {
+			for (const [vehicleId, registered] of vehicles) {
+				if (vehicleId === except || !isPublishable(registered, nowSeconds)) continue;
+				const trip = registered.entity.trip;
+				if (trip?.tripId === tripId && trip.startDate === startDate) return vehicleId;
+			}
+			return undefined;
+		},
+
+		/**
+		 * Retire au véhicule sa course, et ce qui s'en déduisait — quai, rang, départ attendu : un autre
+		 * véhicule vient de la reprendre. Il reste publié sur sa position, sans course, jusqu'à ce que la
+		 * source lui en confirme une.
+		 */
+		release(vehicleId: string): void {
+			const registered = vehicles.get(vehicleId);
+			if (registered === undefined) return;
+
+			const {
+				trip: _trip,
+				stopId: _stopId,
+				currentStopSequence: _sequence,
+				currentStatus: _status,
+				...rest
+			} = registered.entity;
+			registered.entity = rest;
+			registered.departsAt = undefined;
+		},
+
+		/**
 		 * Remplace intégralement l'entrée du véhicule par ce que la source vient d'en dire.
 		 *
 		 * `departsAt` est le départ de la course publiée, en secondes epoch ; il vaut `undefined` quand
@@ -159,13 +193,18 @@ export function useVehicleRegistry(restored: Iterable<readonly [string, Register
 			const published = new Map<string, GtfsRealtime.transit_realtime.IVehiclePosition>();
 
 			for (const [vehicleId, registered] of vehicles) {
-				if (nowSeconds - registered.movedAt > VEHICLE_STALENESS && !awaitsDeparture(registered.departsAt, nowSeconds)) {
-					continue;
-				}
-				published.set(`VM:TCAR:${vehicleId}`, registered.entity);
+				if (isPublishable(registered, nowSeconds)) published.set(`VM:TCAR:${vehicleId}`, registered.entity);
 			}
 
 			return published;
 		},
 	};
+}
+
+/**
+ * Vrai si l'entrée est encore émise : son dernier mouvement date de moins de {@link VEHICLE_STALENESS},
+ * ou elle attend son départ.
+ */
+function isPublishable(registered: RegisteredVehicle, nowSeconds: number): boolean {
+	return nowSeconds - registered.movedAt <= VEHICLE_STALENESS || awaitsDeparture(registered.departsAt, nowSeconds);
 }

@@ -64,6 +64,7 @@ import {
 	serviceDays,
 	tripRun,
 } from "./gtfs-rt/scheduled-trips.js";
+import { currentVehicleRecords, sourceVehicleId } from "./gtfs-rt/source-vehicles.js";
 import { useChangeTracker } from "./gtfs-rt/track-changes.js";
 import { legacyTripUpdate, matchLegacyTrip, useLegacyGtfs } from "./gtfs-rt/use-legacy-gtfs.js";
 import { useLineLocks } from "./gtfs-rt/use-line-locks.js";
@@ -146,6 +147,12 @@ const registry = useVehicleRegistry(restored?.vehicles);
 // appartient : la girouette seule ne départage pas deux lignes qui partagent une destination.
 const lineLocks = useLineLocks(restored?.lineLocks);
 const movementTracker = useMovementTracker(restored?.movements);
+/**
+ * Véhicule → dernière course (cf. `tripRun`) que la source lui a prêtée et que la vérification a
+ * confirmée, qu'elle ait été publiée ou non. C'est elle qui dit si un véhicule publié sur une course
+ * la réclame encore, quand un autre la réclame à son tour (cf. `poll`).
+ */
+const announcedRuns = new Map<string, string>();
 const vehicleOccupancyStatuses = useVehicleOccupancyStatuses();
 const vehicleFleet = await useVehicleFleet(VEHICLES_URL, VEHICLES_INTERVAL);
 
@@ -520,6 +527,7 @@ async function poll() {
 	if (isFreshFeed(fetched, nowSeconds)) missedTrips.vehicleFeedReceived(nowSeconds);
 	const forgotten = registry.prune(nowSeconds);
 	lineLocks.prune(nowSeconds);
+	for (const vehicleId of announcedRuns.keys()) if (!registry.has(vehicleId)) announcedRuns.delete(vehicleId);
 
 	// Journées de service auxquelles une course annoncée peut appartenir, calculées une fois pour tout
 	// le relevé : le calendrier ne change pas d'un véhicule à l'autre.
@@ -538,6 +546,7 @@ async function poll() {
 	let unknownVehicles = 0;
 	let unlocated = 0;
 	let heldByLock = 0;
+	let heldByOther = 0;
 
 	/** Situe le véhicule sur la course indiquée, en comptant les échecs pour la ligne de synthèse. */
 	const locateOn = (vehicleId: string, tripId: string, position: GtfsRealtime.transit_realtime.IPosition) => {
@@ -560,7 +569,7 @@ async function poll() {
 	// décrit, et suivent le même chemin que les autres.
 	const legacyOnly = legacyOnlyVehicles(feed, nowSeconds);
 	const legacyVehicles = new Set(legacyOnly);
-	const vehicles = [...feed.entity.map((entity) => entity.vehicle), ...legacyOnly];
+	const vehicles = [...currentVehicleRecords(feed), ...legacyOnly];
 
 	// Le flux plante parfois en gardant un en-tête frais et une poignée de véhicules figés depuis des
 	// heures : c'est la mise à jour du plus récent véhicule qui dit s'il voit encore le réseau.
@@ -568,9 +577,9 @@ async function poll() {
 	if (latestVehicleUpdate > 0) missedTrips.vehicleUpdated(latestVehicleUpdate, nowSeconds);
 
 	for (const vehicle of vehicles) {
-		// « TCAR:Vehicle::6232:LOC » → « 6232 », le numéro de parc que publient aussi les deux flux
+		// « TCAR:TCAR:Vehicle::6232:LOC » → « 6232 », le numéro de parc que publient aussi les deux flux
 		// de vérification.
-		const vehicleId = vehicle?.vehicle?.id?.split(":")[3];
+		const vehicleId = sourceVehicleId(vehicle?.vehicle?.id);
 		const position = vehicle?.position;
 		if (!vehicleId || !position || !vehicle.trip?.tripId) continue;
 
@@ -737,6 +746,43 @@ async function poll() {
 			continue;
 		}
 
+		// Le SAE prête volontiers à un véhicule la course d'un autre qui la tient toujours : un bus en
+		// retard se voit attribuer celle du bus qui le rattrape, et les deux la réclament ensemble — le
+		// flux, qui n'en publie qu'une entité, sort l'un ou l'autre au gré des relevés. La relayer
+		// mettrait deux véhicules sur une course, et aucun sur celle que le premier assure vraiment.
+		//
+		// Le véhicule déjà publié sur la course la garde donc tant qu'il la réclame encore, et
+		// l'arrivant n'en voit que sa position rafraîchie, sur la course qu'on lui connaissait. Elle ne
+		// change de main que si son titulaire sort du feed, ou si la source lui en a prêté une autre :
+		// une permutation de services décidée par la régulation passe ainsi en deux relevés. L'ancien
+		// titulaire perd alors la course sur-le-champ, et reste publié sans course jusqu'à ce que la
+		// sienne lui soit confirmée : une course n'a jamais deux véhicules. Un titulaire dont on ignore
+		// ce qu'il réclame — publié avant un redémarrage — la garde.
+		if (run !== undefined) {
+			const claimed = tripRun(run.tripId, run.date);
+			announcedRuns.set(vehicleId, claimed);
+
+			const holder = registry.holderOf(run.tripId, run.date, vehicleId, nowSeconds);
+			if (holder !== undefined && (announcedRuns.get(holder) ?? claimed) === claimed) {
+				heldByOther += 1;
+				console.warn(
+					`\t✘ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} — course ${tripId} tenue par ${holder}.`,
+				);
+
+				if (registry.refresh(vehicleId, movedPosition, timestamp, occupancyStatus, relocate(vehicleId, movedPosition)))
+					refreshed += 1;
+				else unknownVehicles += 1;
+				continue;
+			}
+
+			if (holder !== undefined) {
+				registry.release(holder);
+				console.log(
+					`\t⇄ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} — reprend la course ${tripId} à ${holder}, qui en réclame une autre.`,
+				);
+			}
+		}
+
 		// La source annonce bien un quai et un rang, mais on ne les lit plus : ils sont recalculés ici
 		// comme ils le sont pour un véhicule qu'on ne sait pas vérifier, d'après la seule position.
 		const location = locateOn(vehicleId, tripId, movedPosition);
@@ -814,7 +860,7 @@ async function poll() {
 	);
 
 	console.log(
-		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyOnly.length} known only to it, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${unlocated} unlocated, ${forgotten} forgotten).`,
+		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyOnly.length} known only to it, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${unlocated} unlocated, ${forgotten} forgotten).`,
 	);
 }
 
@@ -968,7 +1014,7 @@ function legacyOnlyVehicles(
 	feed: GtfsRealtime.transit_realtime.FeedMessage,
 	nowSeconds: number,
 ): GtfsRealtime.transit_realtime.IVehiclePosition[] {
-	const known = new Set(feed.entity.map(({ vehicle }) => vehicle?.vehicle?.id?.split(":")[3]));
+	const known = new Set(feed.entity.map(({ vehicle }) => sourceVehicleId(vehicle?.vehicle?.id)));
 
 	return [...verificationFeed.verifiedVehicles]
 		.filter(
