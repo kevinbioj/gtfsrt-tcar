@@ -11,7 +11,7 @@ import {
 } from "../config.js";
 import { type ServiceDay, type ServiceRun, serviceDays, tripRun } from "./scheduled-trips.js";
 import { type MissedReason, type MissedTrip, type MissedTripSchedule, scheduleOf } from "./use-missed-trips.js";
-import { courseKey, type StaticGtfs } from "./use-static-gtfs.js";
+import { courseKey, type StaticGtfs, type TripStop } from "./use-static-gtfs.js";
 
 /**
  * Les journées de service que l'historique tient prévues d'avance : la veille, dont les courses
@@ -170,6 +170,18 @@ const MIGRATIONS: readonly string[] = [
 	DROP TABLE course_misses;
 	ALTER TABLE course_misses_v3 RENAME TO course_misses;
 	`,
+	`
+	-- Les arrêts d'une course et leur heure théorique, tels que le GTFS les donnait quand on y a vu un
+	-- véhicule pour la première fois : la course entière, arrêts non datés compris (cf. course_passages).
+	CREATE TABLE course_stops (
+		course_uid    INTEGER NOT NULL REFERENCES courses (course_uid),
+		stop_sequence INTEGER NOT NULL,
+		stop_id       TEXT    NOT NULL,
+		-- Secondes depuis le minuit de la journée de service ; NULL : le GTFS n'en donnait pas.
+		scheduled     INTEGER,
+		PRIMARY KEY (course_uid, stop_sequence)
+	) STRICT, WITHOUT ROWID;
+	`,
 ];
 
 /**
@@ -208,7 +220,7 @@ export type CourseVehicle = {
 	rode: boolean;
 };
 
-/** Le passage réel d'un véhicule à un arrêt, et l'heure théorique de l'arrêt. */
+/** Un arrêt de la course, l'heure théorique de l'arrêt, et le passage réel d'un véhicule s'il a été daté. */
 export type CoursePassage = {
 	stopSequence: number;
 	stopId: string;
@@ -216,8 +228,8 @@ export type CoursePassage = {
 	stop: string;
 	/** Secondes depuis le minuit de la journée de service ; `null` : le GTFS n'en donnait pas. */
 	scheduled: number | null;
-	/** Secondes epoch. */
-	passedAt: number;
+	/** Secondes epoch ; `null` : le passage n'a pas été daté. */
+	passedAt: number | null;
 };
 
 /** Une course de l'historique dans le détail : sa ligne, sa journée, et les passages de chaque véhicule. */
@@ -226,7 +238,7 @@ export type HistoryCourseDetail = {
 	midnight: number;
 	line: HistoryLine;
 	course: HistoryCourse;
-	/** Véhicule → ses passages, par rang d'arrêt. */
+	/** Véhicule → les arrêts de la course et ses passages, par rang d'arrêt. */
 	passages: Map<string, CoursePassage[]>;
 };
 
@@ -324,6 +336,7 @@ type PassageRow = {
 	scheduled: number | null;
 	passed_at: number;
 };
+type CourseStopRow = { stop_sequence: number; stop_id: string; scheduled: number | null };
 type MissRow = { course_uid: number; reason: MissedReason; detected_at: number; restored_at: number | null };
 type LineRow = {
 	route_id: string;
@@ -427,6 +440,13 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 		courseMiss: db.prepare(
 			"SELECT course_uid, reason, detected_at, restored_at FROM course_misses WHERE course_uid = ?",
 		),
+		insertCourseStop: db.prepare(
+			`INSERT INTO course_stops (course_uid, stop_sequence, stop_id, scheduled) VALUES (?, ?, ?, ?)
+			 ON CONFLICT DO NOTHING`,
+		),
+		courseStops: db.prepare(
+			"SELECT stop_sequence, stop_id, scheduled FROM course_stops WHERE course_uid = ? ORDER BY stop_sequence",
+		),
 		coursePassages: db.prepare(
 			`SELECT vehicle_id, stop_sequence, stop_id, scheduled, passed_at FROM course_passages
 			 WHERE course_uid = ? ORDER BY vehicle_id, stop_sequence`,
@@ -437,7 +457,8 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 			 UNION SELECT destination_stop_id FROM courses WHERE course_uid = ?1
 			 UNION SELECT first_stop_id FROM course_vehicles WHERE course_uid = ?1
 			 UNION SELECT last_stop_id FROM course_vehicles WHERE course_uid = ?1
-			 UNION SELECT stop_id FROM course_passages WHERE course_uid = ?1)`,
+			 UNION SELECT stop_id FROM course_passages WHERE course_uid = ?1
+			 UNION SELECT stop_id FROM course_stops WHERE course_uid = ?1)`,
 		),
 		line: db.prepare("SELECT route_id, name, long_name, color, text_color, sort_order FROM lines WHERE route_id = ?"),
 		dismissals: db.prepare("SELECT course_uid, vehicle_id FROM course_vehicle_dismissals"),
@@ -501,6 +522,8 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 	 * à quel arrêt.
 	 */
 	const vehicleWrites = new Map<string, { at: number; stopId: string | null }>();
+	/** Les courses dont les arrêts sont recopiés (cf. {@link recordCourseStops}). */
+	const stopsWritten = new Set<number>();
 	/** Course → quand son dernier écart à l'horaire a été écrit. */
 	const realtimeWrites = new Map<number, number>();
 	/**
@@ -682,6 +705,7 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 		for (const map of [realtimeWrites, live, missWrites]) {
 			for (const uid of map.keys()) if (!keeps(uid)) map.delete(uid);
 		}
+		for (const uid of stopsWritten) if (!keeps(uid)) stopsWritten.delete(uid);
 	};
 
 	/**
@@ -767,7 +791,9 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 	const recordPassages = (gtfs: StaticGtfs, uid: number, observation: VehicleObservation, nowSeconds: number) => {
 		const { run, vehicleId, stopSequence, stoppedAt } = observation;
 		const stops = gtfs.tripStopSequences.get(run.tripId);
-		if (stopSequence === null || stops === undefined) return;
+		if (stops === undefined) return;
+		recordCourseStops(gtfs, uid, stops);
+		if (stopSequence === null) return;
 
 		const at = Math.min(observation.timestamp ?? nowSeconds, nowSeconds);
 		const key = `${uid}|${vehicleId}`;
@@ -803,6 +829,24 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 			);
 			recordStop(gtfs, stop.stopId);
 		}
+	};
+
+	/**
+	 * Recopie les arrêts de la course et leur heure théorique, la première fois qu'on y voit un véhicule :
+	 * la fenêtre de la course les montre tous, datés ou non. Un GTFS rechargé depuis n'y change rien.
+	 */
+	const recordCourseStops = (gtfs: StaticGtfs, uid: number, stops: readonly TripStop[]) => {
+		if (stopsWritten.has(uid)) return;
+		for (const stop of stops) {
+			statements.insertCourseStop.run(
+				uid,
+				stop.stopSequence,
+				stop.stopId,
+				Number.isFinite(stop.arrival) ? stop.arrival : null,
+			);
+			recordStop(gtfs, stop.stopId);
+		}
+		stopsWritten.add(uid);
 	};
 
 	/** Ce que la course est devenue, d'après ce que l'historique en sait (cf. {@link CourseStatus}). */
@@ -1134,17 +1178,46 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 				nowSeconds,
 			);
 
-			const passages = new Map<string, CoursePassage[]>();
+			// Les arrêts de la course : recopiés quand on y a vu un véhicule, et à défaut — course inscrite
+			// avant qu'on les recopie —, ceux du GTFS chargé, s'il la décrit encore.
+			const gtfs = staticGtfs.data;
+			let stops = (statements.courseStops.all(courseId) as CourseStopRow[]).map((stop) => ({
+				stopSequence: stop.stop_sequence,
+				stopId: stop.stop_id,
+				stop: names.get(stop.stop_id) ?? stop.stop_id,
+				scheduled: stop.scheduled,
+			}));
+			if (stops.length === 0) {
+				stops = (gtfs.tripStopSequences.get(row.trip_id) ?? []).map((stop) => ({
+					stopSequence: stop.stopSequence,
+					stopId: stop.stopId,
+					stop: names.get(stop.stopId) ?? gtfs.stopNames.get(stop.stopId) ?? stop.stopId,
+					scheduled: Number.isFinite(stop.arrival) ? stop.arrival : null,
+				}));
+			}
+
+			// Chaque véhicule vu y prend la course entière : ses passages datés, et les autres arrêts sans heure.
+			const dated = new Map<string, Map<number, CoursePassage>>();
+			for (const vehicle of course.vehicles) dated.set(vehicle.vehicleId, new Map());
 			for (const passage of statements.coursePassages.all(courseId) as PassageRow[]) {
-				const list = passages.get(passage.vehicle_id) ?? [];
-				list.push({
+				const list = dated.get(passage.vehicle_id) ?? new Map<number, CoursePassage>();
+				list.set(passage.stop_sequence, {
 					stopSequence: passage.stop_sequence,
 					stopId: passage.stop_id,
 					stop: names.get(passage.stop_id) ?? passage.stop_id,
 					scheduled: passage.scheduled,
 					passedAt: passage.passed_at,
 				});
-				passages.set(passage.vehicle_id, list);
+				dated.set(passage.vehicle_id, list);
+			}
+			const passages = new Map<string, CoursePassage[]>();
+			for (const [vehicleId, list] of dated) {
+				for (const stop of stops)
+					if (!list.has(stop.stopSequence)) list.set(stop.stopSequence, { ...stop, passedAt: null });
+				passages.set(
+					vehicleId,
+					[...list.values()].sort((a, b) => a.stopSequence - b.stopSequence),
+				);
 			}
 
 			return {

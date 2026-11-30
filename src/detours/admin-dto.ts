@@ -556,8 +556,8 @@ export type TimelineCourseDto = {
 };
 
 /**
- * Le passage réel d'un véhicule à un arrêt de la course, et l'heure théorique de l'arrêt telle que le
- * GTFS la donnait alors.
+ * Un arrêt de la course, son heure théorique telle que le GTFS la donnait alors, et le passage réel d'un
+ * véhicule s'il a été daté.
  */
 export type CoursePassageDto = {
 	stopSequence: number;
@@ -566,8 +566,8 @@ export type CoursePassageDto = {
 	stop: string;
 	/** Secondes depuis le minuit de la journée de service ; `null` : le GTFS n'en donnait pas. */
 	scheduled: number | null;
-	/** Secondes epoch. */
-	passedAt: number;
+	/** Secondes epoch ; `null` : on n'a pas de relevé qui date le passage. */
+	passedAt: number | null;
 };
 
 /** Une course de l'historique dans le détail, telle que la montre sa fenêtre. */
@@ -578,7 +578,7 @@ export type CourseDetailDto = {
 	now: number;
 	line: TimelineLineDto;
 	course: TimelineCourseDto;
-	/** Véhicule → ses passages réels, par rang d'arrêt ; rien pour un véhicule qu'on n'a pas suivi d'arrêt en arrêt. */
+	/** Véhicule → les arrêts de la course et ses passages réels, par rang d'arrêt : la course entière, arrêts non datés compris. */
 	passages: Record<string, CoursePassageDto[]>;
 };
 

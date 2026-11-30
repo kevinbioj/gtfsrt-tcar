@@ -198,7 +198,8 @@ function VehicleSection({
 			</div>
 			{passages.length === 0 ? (
 				<p className="m-0 text-[13px] text-muted-foreground">
-					Aucun passage daté : le véhicule n'a pas été suivi d'arrêt en arrêt.
+					Arrêts de la course inconnus : le GTFS chargé ne la décrit plus, et le véhicule n'a pas été suivi d'arrêt en
+					arrêt.
 				</p>
 			) : (
 				<Table>
@@ -220,7 +221,9 @@ function VehicleSection({
 								<TableCell className="text-right font-mono">
 									{passage.scheduled === null ? "—" : formatGtfsTime(passage.scheduled)}
 								</TableCell>
-								<TableCell className="text-right font-mono">{formatClock(passage.passedAt).slice(0, 5)}</TableCell>
+								<TableCell className={cn("text-right font-mono", passage.passedAt === null && "text-muted-foreground")}>
+									{passage.passedAt === null ? "?" : formatClock(passage.passedAt).slice(0, 5)}
+								</TableCell>
 								<Gap passage={passage} midnight={midnight} />
 							</TableRow>
 						))}
@@ -233,6 +236,7 @@ function VehicleSection({
 
 /** L'écart d'un passage à l'horaire théorique, en minutes : « +3 min » de retard, « −1 min » d'avance. */
 function Gap({ passage, midnight }: { passage: CoursePassageDto; midnight: number }) {
+	if (passage.passedAt === null) return <TableCell className="text-right font-mono text-muted-foreground">?</TableCell>;
 	if (passage.scheduled === null) return <TableCell className="text-right">—</TableCell>;
 	const gap = passage.passedAt - (midnight + passage.scheduled);
 	const minutes = Math.round(gap / 60);
