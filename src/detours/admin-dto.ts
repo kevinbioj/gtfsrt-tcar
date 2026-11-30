@@ -432,10 +432,10 @@ export type MessageDto = { code: number; message: string };
 // --- courses non honorées ---
 
 /**
- * Pourquoi une course passe pour non honorée : absente du SAE (supprimée en amont), ou publiée sans
- * avance ni retard et sans véhicule rattaché.
+ * Pourquoi une course est supprimée : partie sans véhicule rattaché (`orphan`), ou supprimée à la main
+ * (`manual`).
  */
-export type MissedReason = "absent" | "ghost";
+export type MissedReason = "orphan" | "manual";
 
 export type MissedTripDto = {
 	/** Course et journée de service (« TCAR:9433:20261124 »), ce qui la désigne pour la rétablir. */
@@ -479,6 +479,25 @@ export type MissedDirectionDto = { directionId: number; headsigns: string[]; tri
 
 /** Les courses non honorées de la journée, ligne par ligne dans l'ordre du réseau, puis sens par sens. */
 export type MissedTripsDto = { lines: { line: LineDto; directions: MissedDirectionDto[] }[] };
+
+/**
+ * Un départ que l'exploitant peut supprimer à la main : partis depuis deux heures au plus, ou prévus dans
+ * les six heures. `departure` se compte en secondes depuis le minuit de sa journée de service, `departsAt`
+ * en secondes epoch. `cancelled` : il est publié supprimé en ce moment, à la main ou non.
+ */
+export type CancellableDepartureDto = {
+	run: string;
+	tripId: string;
+	departure: number;
+	departsAt: number;
+	origin: string;
+	destination: string;
+	/** La voiture, sans le préfixe du réseau ; `null` quand le GTFS n'en donne pas. */
+	vehicle: string | null;
+	cancelled: boolean;
+};
+
+export type CancellableDeparturesDto = { now: number; departures: CancellableDepartureDto[] };
 
 // --- historique des voitures ---
 

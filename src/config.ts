@@ -1,8 +1,10 @@
 import type { RelayedNetwork } from "./gtfs-rt/use-relayed-networks.js";
 
 /**
- * Lignes TCAR dont le temps réel de la source est authentique, hormis certains parcours (cf.
- * {@link NON_REALTIME_TRIPS}). Ailleurs, la source rebadge l'horaire théorique en temps réel :
+ * Lignes TCAR dont le temps réel de la source est authentique, hormis les courses sous-traitées à TNI :
+ * celles dont la voiture est une voiture TNI (`block_id` « TNI:06-1 »), dont les bus ne sont pas dans
+ * le SAE TCAR — tous les doublages, et les lignes 10 et 43 le samedi. Elles relèveront du temps réel de
+ * TNI, le jour où il existera (cf. `isTniBlock`). Ailleurs, la source rebadge l'horaire théorique en temps réel :
  * ses véhicules ne sont jamais publiés — tout au plus rafraîchit-on la position d'un véhicule déjà
  * connu — et ses trip updates sont réduits aux seules suppressions d'arrêt (cf. `keepOnlySkippedStops`).
  *
@@ -31,45 +33,6 @@ export const REALTIME_LINES = new Set([
 	"41",
 	"43",
 	"98",
-]);
-
-/**
- * Une course TCAR telle que le GTFS statique la décrit, soumise aux règles de {@link NON_REALTIME_TRIPS}.
- */
-export type NonRealtimeCandidate = {
-	tripId: string;
-	serviceId: string;
-	directionId: number;
-	/** Nom du premier arrêt, tel que le GTFS l'écrit ; vide s'il est inconnu. */
-	origin: string;
-	/** Nom du dernier arrêt, tel que le GTFS l'écrit ; vide s'il est inconnu. */
-	destination: string;
-	/** Destination affichée (`trip_headsign`), qui peut différer du dernier arrêt. */
-	headsign: string;
-	/**
-	 * Départ théorique du premier arrêt, « HH:MM:SS » comme le GTFS l'écrit — donc au-delà de
-	 * « 24:00:00 » pour une course qui part après minuit ; vide s'il est inconnu.
-	 */
-	departure: string;
-	/** La course part-elle de cet arrêt ? Casse, accents et ponctuation n'y comptent pas. */
-	from(name: string): boolean;
-	/** La course finit-elle à cet arrêt ? Casse, accents et ponctuation n'y comptent pas. */
-	to(name: string): boolean;
-};
-
-/**
- * Courses écartées du temps réel de la source bien que leur ligne figure dans {@link REALTIME_LINES} :
- * ligne → règle qui reconnaît, parmi les courses de la ligne, celles à écarter. Elles sont traitées
- * comme celles d'une ligne sans vrai temps réel — véhicule jamais publié depuis elles, trip update
- * réduit aux suppressions d'arrêt.
- *
- * Une course que le GTFS statique ne connaît pas n'est jamais écartée.
- */
-export const NON_REALTIME_TRIPS = new Map<string, (trip: NonRealtimeCandidate) => boolean>([
-	// Doublages TNI
-	["05", (trip) => trip.serviceId.startsWith("TCAR_ROUGE_ME_") && trip.to("Théâtre des Arts (Quais)")],
-	["20", (trip) => trip.from("Waddington") && trip.to("Boulingrin")],
-	["22", (trip) => trip.from("Gare-Rue Verte") && trip.to("Parc de la Vatine")],
 ]);
 
 export const PORT = 3000;
@@ -277,13 +240,26 @@ export const VEHICLE_MEMORY_DURATION = Temporal.Duration.from({ minutes: 90 }).t
 export const BLOCK_CHANGE_CONFIRMATION = Temporal.Duration.from({ minutes: 5 }).total("seconds");
 
 /**
- * Temps après l'arrivée théorique de sa course pendant lequel un véhicule reste lié à sa voiture (cf.
- * {@link BLOCK_CHANGE_CONFIRMATION}). Une course en retard n'est pas finie à l'heure : la marge couvre
- * le retard. Au-delà, sa course est derrière lui, et la suivante peut être sur une autre voiture sans
- * attendre — un bus qui reprend du service après sa pause, encore au registre (cf.
- * {@link VEHICLE_MEMORY_DURATION}).
+ * Temps après son arrivée au-delà duquel une course est derrière le véhicule qui l'a assurée (cf.
+ * `runIsOver`). L'arrivée est la plus tardive de la théorique et de celle qu'annoncent les trip updates :
+ * une course en retard n'est pas finie à l'heure.
+ *
+ * Passé ce délai, la course n'est plus publiée, même si la source l'annonce encore — le SAE garde un
+ * véhicule sur la course qu'il a finie jusqu'à {@link SERVICE_RUN_MARGIN} après, et le feed le montrait
+ * jusqu'à une heure de trop. Le véhicule sort alors sans course. Et elle ne le lie plus à sa voiture
+ * (cf. {@link BLOCK_CHANGE_CONFIRMATION}) : un bus qui reprend du service après sa pause, encore au
+ * registre (cf. {@link VEHICLE_MEMORY_DURATION}), part sans attendre sur une autre.
  */
-export const BLOCK_BINDING_MARGIN = Temporal.Duration.from({ minutes: 30 }).total("seconds");
+export const RUN_OVER_MARGIN = Temporal.Duration.from({ minutes: 15 }).total("seconds");
+
+/**
+ * Temps de route loin du tracé de sa course (cf. {@link MAX_SHAPE_OFFSET}) au-delà duquel un véhicule
+ * la perd, quand la source ne la lui confirme pas. Le SAE laisse parfois un bus sur une course du matin,
+ * non suivie, pendant qu'il roule ailleurs ; il l'accroche au passage à un départ de la ligne, et on
+ * gardait ce départ des heures durant, à ne faire que rafraîchir sa position (6521, le 2026-11-30).
+ * Une course que la source confirme n'est jamais retirée ainsi : son véhicule est dévié.
+ */
+export const OFF_ROUTE_LIMIT = Temporal.Duration.from({ minutes: 10 }).total("seconds");
 
 /**
  * Âge au-delà duquel un relevé de vérification — flux Astuce comme instantané SAE — ne confirme plus
@@ -495,12 +471,18 @@ export const TRIP_MODIFICATIONS_ID_SALT = "2026-11-23";
 export const FINISHED_TRIP_RETENTION = Temporal.Duration.from({ hours: 1 }).total("seconds");
 
 /**
- * Délai accordé à une course TCAR après son départ théorique avant de la tenir pour non honorée,
- * faute de matériel (cf. `useMissedTrips`) : absente du SAE, ou publiée sans avance ni retard et sans
- * véhicule rattaché. Rien ne se conclut avant — ni sur les courses à venir, ni sur celle dont le
- * véhicule est rattaché avec une minute ou deux de retard, qu'on supprimerait puis rétablirait aussitôt.
+ * Délai accordé à une course TCAR après son départ — celui qu'annoncent les trip updates, à défaut le
+ * théorique — avant de la tenir pour non honorée faute de véhicule rattaché (cf. `useMissedTrips`).
+ * Rien ne se conclut avant : ni sur les courses à venir, ni sur celle dont le véhicule part avec une
+ * minute ou deux de retard, qu'on supprimerait puis rétablirait aussitôt.
  */
 export const MISSED_TRIP_GRACE = Temporal.Duration.from({ minutes: 5 }).total("seconds");
+/**
+ * Temps sans véhicule rattaché au-delà duquel une course partie est orpheline, et supprimée (cf.
+ * `useMissedTrips`) : celle qui perd le sien — le SAE le lâche le temps de quelques relevés, ou le
+ * prête un instant à une autre course — ne l'est pas sur-le-champ.
+ */
+export const ORPHAN_TRIP_DELAY = Temporal.Duration.from({ minutes: 5 }).total("seconds");
 /**
  * Âge au-delà duquel le relevé d'un flux SAE — trip updates ou positions, d'après son
  * `header.timestamp` — ne permet plus de constater qu'une course manque : un flux figé n'annonce plus
@@ -510,25 +492,11 @@ export const MISSED_TRIP_FEED_STALENESS = Temporal.Duration.from({ minutes: 3 })
 /**
  * Silence au-delà duquel plus aucun véhicule du flux des positions SAE n'a été mis à jour — d'après le
  * plus récent `vehicle.timestamp` — et une course sans véhicule ne prouve plus qu'elle manque : les
- * courses `ghost` ne se constatent plus, et celles déjà constatées ne sont plus publiées supprimées
+ * courses orphelines ne se constatent plus, et celles déjà constatées ne sont plus publiées supprimées
  * (cf. `useMissedTrips`). Le flux peut en effet planter en gardant un en-tête frais et une poignée de
  * véhicules figés depuis des heures.
  */
 export const MISSED_TRIP_VEHICLE_SILENCE = Temporal.Duration.from({ minutes: 2, seconds: 30 }).total("seconds");
-/**
- * Lignes TCAR soustraites au constat des courses non honorées (cf. `useMissedTrips`), certains jours
- * de la semaine : ligne → jours de service, numérotés comme `Temporal` et le GTFS — 1 pour le lundi,
- * 7 pour le dimanche. Le SAE y est en panne, et ses courses y passeraient toutes pour supprimées.
- *
- * Le jour est celui de la journée de service de la course, pas celui de l'horloge. Une course déjà
- * constatée sur l'une de ces lignes ce jour-là n'est plus publiée supprimée.
- */
-export const MISSED_TRIP_EXEMPTIONS = new Map<string, readonly number[]>([
-	// Panne du SAE le samedi (2026-11-28).
-	["10", [6]],
-	["43", [6]],
-]);
-
 /**
  * Écart toléré entre l'instant d'un relevé et l'horaire théorique d'une course déviée pour que le
  * véhicule soit situé sur son itinéraire dévié : la position ne dit pas de quelle journée de service

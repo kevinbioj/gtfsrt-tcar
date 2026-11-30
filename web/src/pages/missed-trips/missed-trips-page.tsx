@@ -26,8 +26,11 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { apiUrl } from "@/lib/api";
 import { formatClock, formatGtfsTime, plural } from "@/lib/format";
 import { useMissedTrips, useRoutes, useSetMissedTripRestored } from "@/lib/queries";
+
+import { CancelTripDialog } from "./cancel-trip-dialog";
 
 export type MissedTripTab = "cancelled" | "restored" | "all";
 
@@ -38,8 +41,8 @@ export const TABS: { value: MissedTripTab; label: string; keeps: (trip: MissedTr
 ];
 
 const REASONS: Record<MissedReason, string> = {
-	absent: "Aucun trip update",
-	ghost: "Trip update retard=0 + pas de véhicule rattaché",
+	orphan: "Sans véhicule rattaché",
+	manual: "Supprimée à la main",
 };
 
 /**
@@ -115,9 +118,13 @@ export function MissedTripsPage() {
 				title="Courses supp."
 				description="Tableau des courses de la journée identifiées comme étant supprimées selon les données en temps réel. ATTENTION : reset à minuit !"
 			>
-				<Button variant="outline" size="lg" disabled={groups.length === 0} onClick={() => downloadCsv(groups)}>
-					<DownloadIcon data-icon="inline-start" />
-					Exporter en CSV
+				<CancelTripDialog routes={routes.data ?? []} />
+				{/* Le serveur génère le fichier — toutes les courses supprimées de la journée, quels que soient les filtres. */}
+				<Button variant="outline" size="lg" asChild>
+					<a href={apiUrl("/missed-trips/export")} download>
+						<DownloadIcon data-icon="inline-start" />
+						Exporter en CSV
+					</a>
 				</Button>
 			</PageHeader>
 
@@ -431,60 +438,3 @@ function useColumnWidths(groups: MissedTripsDto["lines"]): React.CSSProperties {
 }
 
 /** Les colonnes de l'export, dans l'ordre. */
-const CSV_HEADER = [
-	"Ligne",
-	"Direction",
-	"Voiture",
-	"ID course",
-	"Terminus de départ",
-	"Départ",
-	"Arrivée",
-	"Terminus d'arrivée",
-	"Arrêt de référence",
-	"Heure de référence",
-	"Motif",
-	"Constatée à",
-	"État",
-	"Rétablie à",
-	"Terminée",
-];
-
-/**
- * Toutes les courses non honorées de la journée en CSV — quels que soient l'onglet, la ligne et la
- * case des courses terminées —, telles que la page les a reçues. Le point-virgule et la marque d'ordre
- * UTF-8 sont ce qu'attend un tableur réglé en français : les colonnes s'y séparent, les accents s'y
- * lisent. Les heures de course sont celles du GTFS (« 25:10 »), celles des constats à l'heure locale.
- */
-function downloadCsv(groups: MissedTripsDto["lines"]) {
-	const rows = groups.flatMap((group) =>
-		group.directions.flatMap((direction) =>
-			direction.trips.map((trip) => [
-				group.line.line,
-				direction.headsigns.join(" / "),
-				trip.vehicle ?? "",
-				trip.tripId.split(":").at(-1) ?? trip.tripId,
-				trip.origin,
-				formatGtfsTime(trip.departure),
-				formatGtfsTime(trip.arrival),
-				trip.destination,
-				trip.reference.name,
-				formatGtfsTime(trip.reference.time),
-				REASONS[trip.reason],
-				formatClock(trip.detectedAt),
-				trip.restoredAt === null ? "Supprimée" : "Rétablie",
-				trip.restoredAt === null ? "" : formatClock(trip.restoredAt),
-				trip.finished ? "oui" : "non",
-			]),
-		),
-	);
-	const field = (value: string) => (/[";\n\r]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value);
-	const csv = [CSV_HEADER, ...rows].map((row) => row.map(field).join(";")).join("\r\n");
-
-	const url = URL.createObjectURL(new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8" }));
-	const link = document.createElement("a");
-	link.href = url;
-	link.download = `courses-non-honorees-${new Date().toLocaleDateString("sv-SE")}.csv`;
-	link.click();
-	// Le téléchargement part du clic, mais certains navigateurs lisent l'adresse un instant après.
-	setTimeout(() => URL.revokeObjectURL(url), 1000);
-}

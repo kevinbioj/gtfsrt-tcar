@@ -1,5 +1,10 @@
 import type GtfsRealtime from "gtfs-realtime-bindings";
-import { FINISHED_TRIP_RETENTION, MISSED_TRIP_GRACE, MISSED_TRIP_VEHICLE_SILENCE } from "../config.js";
+import {
+	FINISHED_TRIP_RETENTION,
+	MISSED_TRIP_GRACE,
+	MISSED_TRIP_VEHICLE_SILENCE,
+	ORPHAN_TRIP_DELAY,
+} from "../config.js";
 import { HOME_NETWORK, networkOf } from "../utils/network.js";
 import { type ServiceDay, type ServiceRun, serviceDays, tripRun } from "./scheduled-trips.js";
 import type { StaticGtfs, TripStop } from "./use-static-gtfs.js";
@@ -7,11 +12,12 @@ import type { StaticGtfs, TripStop } from "./use-static-gtfs.js";
 /**
  * Pourquoi une course passe pour non honorée :
  *
- *  - `absent` : le SAE ne la publie pas — elle y a été supprimée en amont, faute de matériel ;
- *  - `ghost` : il la publie, mais sans avance ni retard, et aucun véhicule ne la porte — personne ne
- *    l'a prise.
+ *  - `orphan` : aucun véhicule ne la porte — personne ne l'a prise, ou celui qui l'avait l'a lâchée.
+ *    Que le SAE la publie encore ou non n'y change rien ;
+ *  - `manual` : l'exploitant l'a supprimée à la main (cf. `cancelManually`). Elle le reste quoi qu'il
+ *    arrive — un véhicule qui s'y rattache n'y change rien —, jusqu'à ce qu'il la rétablisse.
  */
-export type MissedReason = "absent" | "ghost";
+export type MissedReason = "orphan" | "manual";
 
 /** Un arrêt de l'horaire théorique : son quai, et son heure en secondes depuis le minuit de la journée de service. */
 export type ScheduledStop = { stopId: string; time: number };
@@ -43,18 +49,20 @@ export type MissedTrip = {
 };
 
 /**
- * Version des preuves de circulation (`served`). Celles d'une autre version sont jetées à la relecture
- * (cf. `loadState`) : la version 1 tenait pour preuve la course que le SAE prête à un véhicule avant
- * toute correction — il se trompe de ligne, et la course passait pour roulée.
+ * Version de l'état des rattachements (`attached`, `completed`). Ceux d'une autre version sont jetés à
+ * la relecture (cf. `loadState`) : jusqu'à la version 2, le module tenait des preuves de circulation
+ * définitives — un écart à l'horaire suffisait —, quand seul compte désormais le véhicule rattaché.
  */
-export const SERVED_VERSION = 2;
+export const MISSED_TRIPS_STATE_VERSION = 3;
 
 /** Ce que le module retient d'un relevé à l'autre, et d'un démarrage à l'autre (cf. `loadState`). */
 export type MissedTripsState = {
-	/** La version des preuves de circulation (cf. {@link SERVED_VERSION}). */
-	servedVersion: number;
-	/** Les courses qui ont fait la preuve qu'elles roulent (cf. `tripRun`). */
-	served: string[];
+	/** La version des rattachements (cf. {@link MISSED_TRIPS_STATE_VERSION}). */
+	version: number;
+	/** Course (cf. `tripRun`) → la dernière fois qu'un véhicule y était rattaché, en secondes epoch. */
+	attached: [string, number][];
+	/** Les courses dont le véhicule a atteint le terminus : elles sont finies. */
+	completed: string[];
 	/** Les courses constatées non honorées. */
 	missed: [string, MissedTrip][];
 	/** Les courses que l'exploitant a rétablies, et quand. */
@@ -68,6 +76,12 @@ export type MissedTripsState = {
 export type RestoredMissedTripsState = Omit<MissedTripsState, "missed"> & {
 	missed: [string, Omit<MissedTrip, "schedule"> & { schedule?: MissedTripSchedule }][];
 };
+
+/**
+ * Fraîcheur au-delà de laquelle un véhicule n'est plus rattaché à la course « en ce moment », en
+ * secondes : quelques relevés des positions manqués.
+ */
+const ATTACHED_WINDOW = 60;
 
 /**
  * Écart à l'horaire théorique au-delà duquel un horaire annoncé est du temps réel, en secondes. Le SAE
@@ -86,38 +100,39 @@ const VEHICLE_FEED_SILENCE = 60;
 /**
  * Les courses qui ne circulent pas faute de matériel, et ce qu'on en publie.
  *
- * Deux façons de manquer. La course supprimée en amont dans le SAE n'y figure plus du tout ; celle qui
- * l'est au dernier moment y reste, réduite à son horaire théorique — ni avance ni retard —, et aucun
- * véhicule ne la porte dans le flux des positions. Le flux des trip updates n'en porte jamais : c'est
- * le flux des positions qui dit quel véhicule assure quelle course — une fois corrigé de ce qu'il dit
- * de faux (cf. `poll`) : il prête volontiers à un véhicule la course d'une autre ligne.
+ * Une seule preuve qu'une course roule : un véhicule y est rattaché dans le feed — une fois corrigé de
+ * ce que la source dit de faux (cf. `poll`) : elle prête volontiers à un véhicule la course d'une autre
+ * ligne. Ni le trip update ni son écart à l'horaire ne prouvent rien : le SAE annonce des retards sur
+ * des courses que personne ne tient.
  *
- * Rien ne se conclut à la hâte :
+ * Une course est donc supprimée quand son départ — celui qu'annoncent les trip updates, à défaut le
+ * théorique — est passé de {@link MISSED_TRIP_GRACE}, et qu'aucun véhicule n'y est rattaché depuis
+ * {@link ORPHAN_TRIP_DELAY} : elle n'a pas de véhicule, ou elle a perdu le sien (`orphan`). Que le SAE
+ * la publie encore ou non n'y change rien.
  *
- *  - seule une course partie depuis {@link MISSED_TRIP_GRACE} est jugée — rien sur celles à venir ;
- *  - une course qui a montré, une fois partie, qu'elle roule — un véhicule l'a portée, ou elle
- *    annonce un écart à l'horaire — n'est plus jamais tenue pour non honorée de la journée : c'est
- *    ce qui laisse en paix celle qui s'est achevée normalement, fût-ce en avance ;
- *  - rien ne se constate quand l'un des deux flux SAE est en panne : toutes les courses y
- *    passeraient pour absentes ;
- *  - une course `ghost` ne se constate, ni ne se publie supprimée, que si au moins un véhicule du
- *    flux des positions a été mis à jour depuis {@link MISSED_TRIP_VEHICLE_SILENCE} : un flux qui a
- *    planté peut garder un en-tête frais et quelques véhicules figés, et plus aucune course n'y
- *    porterait de véhicule.
+ * Le constat suit le véhicule, dans les deux sens : un véhicule qui s'y rattache le lève, et une course
+ * qui le perd de nouveau redevient orpheline au même délai. Il ne se fait que pendant que la course doit
+ * rouler, jusqu'à son arrivée — annoncée ou théorique, la plus tardive —, et jamais sur une course dont
+ * le véhicule a atteint le terminus : elle est finie, fût-ce en avance, et il est passé à la suivante.
+ *
+ * Rien ne se conclut quand l'un des deux flux SAE est en panne : toutes les courses y passeraient pour
+ * absentes. Une course orpheline ne se constate, ni ne se publie supprimée, que si au moins un véhicule
+ * du flux des positions a été mis à jour depuis {@link MISSED_TRIP_VEHICLE_SILENCE} : un flux qui a
+ * planté peut garder un en-tête frais et quelques véhicules figés, et plus aucune course n'y porterait
+ * de véhicule.
  *
  * Un constat tient jusqu'au bout de la journée, même quand la course sort du flux SAE à son heure
- * d'arrivée ; il tombe dès que la course fait la preuve qu'elle roule — un véhicule rattaché en
- * retard —, ou que l'exploitant la rétablit. Le rétablissement ne vaut que pour cette course-là, ce
- * jour-là : tout s'oublie avec la journée de service (cf. `prune`).
+ * d'arrivée, à moins qu'un véhicule ne s'y rattache ou que l'exploitant ne la rétablisse. Le
+ * rétablissement ne vaut que pour cette course-là, ce jour-là : tout s'oublie avec la journée de
+ * service (cf. `prune`).
  *
  * Un redémarrage ne change rien au compte des courses supprimées. `restored` rend au module ce qu'il
- * savait au dernier arrêt du producteur — constats, preuves de circulation, rétablissements —, et le
- * premier relevé juge toutes les courses en cours, y compris celles parties pendant l'arrêt : une
- * course que le SAE a cessé de publier ne se constate pas deux fois, et une course qui manque ne
- * passe pas entre les mailles parce que le producteur redémarrait.
+ * savait au dernier arrêt du producteur — constats, rattachements, rétablissements —, et le premier
+ * relevé juge toutes les courses en cours, y compris celles parties pendant l'arrêt.
  */
 export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: RestoredMissedTripsState) {
-	const served = new Set(restored?.served ?? []);
+	const attachedAt = new Map(restored?.attached ?? []);
+	const completed = new Set(restored?.completed ?? []);
 	const missed = new Map<string, MissedTrip>();
 	// Un constat d'avant `schedule` le reprend du GTFS chargé ; celui que ce GTFS ne décrit plus est oublié.
 	for (const [run, trip] of restored?.missed ?? []) {
@@ -131,7 +146,7 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Rest
 	let vehicleUpdatedAt: number | undefined;
 
 	/** Plus aucun véhicule n'est mis à jour : l'absence de véhicule sur une course ne prouve plus rien. */
-	const ghostsSuspended = (nowSeconds: number) =>
+	const orphansSuspended = (nowSeconds: number) =>
 		vehicleUpdatedAt === undefined || nowSeconds - vehicleUpdatedAt > MISSED_TRIP_VEHICLE_SILENCE;
 
 	/**
@@ -144,34 +159,44 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Rest
 		const [yesterday, today] = serviceDays(gtfs, [-1, 0]) as [ServiceDay, ServiceDay];
 		const keeps = (run: string, arrival = gtfs.tripArrivals.get(splitRun(run).tripId)) => {
 			const { date } = splitRun(run);
-			if (date === today.date) return true;
+			// Une course de demain — supprimée à la main d'avance — se garde jusqu'à son jour.
+			if (date >= today.date) return true;
 			if (date !== yesterday.date) return false;
 			return arrival !== undefined && yesterday.midnight + arrival + FINISHED_TRIP_RETENTION >= nowSeconds;
 		};
-		for (const run of served) if (!keeps(run)) served.delete(run);
+		for (const run of attachedAt.keys()) if (!keeps(run)) attachedAt.delete(run);
+		for (const run of completed) if (!keeps(run)) completed.delete(run);
 		for (const [run, trip] of missed) if (!keeps(run, trip.schedule.arrival.time)) missed.delete(run);
 		for (const run of restoredAt.keys())
 			if (!keeps(run, missed.get(run)?.schedule.arrival.time)) restoredAt.delete(run);
 	};
 
-	/** La course est-elle partie, d'après l'horaire théorique ? */
-	const hasDeparted = (tripId: string, midnight: number, nowSeconds: number) => {
-		const departure = staticGtfs.data.tripDepartures.get(tripId);
-		return departure !== undefined && midnight + departure <= nowSeconds;
+	/** Un véhicule est-il rattaché à la course en ce moment ? */
+	const isAttached = (run: string, nowSeconds: number) => {
+		const at = attachedAt.get(run);
+		return at !== undefined && nowSeconds - at <= ATTACHED_WINDOW;
 	};
 
-	const isMissedRun = (run: string) => missed.has(run) && !served.has(run);
-
 	/** La course constatée non honorée est-elle à publier supprimée en ce moment ? */
-	const isPublishedCancelled = (run: string, nowSeconds: number) =>
-		isMissedRun(run) && !restoredAt.has(run) && !(missed.get(run)?.reason === "ghost" && ghostsSuspended(nowSeconds));
+	const isPublishedCancelled = (run: string, nowSeconds: number) => {
+		const trip = missed.get(run);
+		if (trip === undefined || restoredAt.has(run)) return false;
+		if (trip.reason === "manual") return true;
+		return !isAttached(run, nowSeconds) && !orphansSuspended(nowSeconds);
+	};
 
 	prune(Math.floor(Date.now() / 1000));
 
 	return {
 		/** L'état du module, tel qu'il sera réécrit sur disque. */
 		snapshot(): MissedTripsState {
-			return { servedVersion: SERVED_VERSION, served: [...served], missed: [...missed], restored: [...restoredAt] };
+			return {
+				version: MISSED_TRIPS_STATE_VERSION,
+				attached: [...attachedAt],
+				completed: [...completed],
+				missed: [...missed],
+				restored: [...restoredAt],
+			};
 		},
 
 		/** Le flux des positions SAE a répondu, avec des véhicules et un relevé frais. */
@@ -190,96 +215,112 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Rest
 
 		/**
 		 * Un véhicule est publié sur cette course, après correction de ce que la source en dit — exemplaire,
-		 * ligne, mouvement. Une fois la course partie, c'est la preuve qu'elle roule ; avant, le véhicule
-		 * peut encore la céder à une autre.
+		 * ligne, mouvement. `atTerminus` : il se dirige vers son dernier arrêt, ou y est — la course est
+		 * finie, quoi qu'il fasse ensuite.
 		 */
-		observeVehicle(run: ServiceRun, days: readonly ServiceDay[], nowSeconds: number): void {
-			const midnight = days.find(({ date }) => date === run.date)?.midnight;
-			if (midnight === undefined || !hasDeparted(run.tripId, midnight, nowSeconds)) return;
-			served.add(tripRun(run.tripId, run.date));
+		observeVehicle(run: ServiceRun, atTerminus: boolean, nowSeconds: number): void {
+			const key = tripRun(run.tripId, run.date);
+			attachedAt.set(key, nowSeconds);
+			if (atTerminus) completed.add(key);
 		},
 
 		/**
 		 * Constate, au relevé des trip updates, les courses qui ne circulent pas.
 		 *
-		 *  - `present` : les courses TCAR à vrai temps réel que publient les flux sources (cf. `tripRun`),
-		 *    et si elles annoncent un écart à l'horaire (cf. {@link deviatesFromSchedule}) ;
+		 *  - `departsAt`, `arrivesAt` : le départ et l'arrivée de la course, en secondes epoch — annoncés
+		 *    par les trip updates, à défaut théoriques ; `undefined` quand on les ignore ;
 		 *  - `tripFeedHealthy` : le flux des trip updates SAE a répondu ce tour-ci, frais et non vide ;
 		 *  - `judged` : la course relève-t-elle de ce constat — ligne à vrai temps réel, course qu'aucune
 		 *    modification n'annule déjà ;
-		 *  - `exempt` : la course est-elle soustraite au constat ce jour-là (cf. `MISSED_TRIP_EXEMPTIONS`) —
-		 *    elle n'est pas jugée, et le constat qu'on en avait déjà fait est oublié.
+		 *  - `exempt` : la course est-elle soustraite au constat — sous-traitée à TNI (cf. `isTniBlock`) —
+		 *    ce jour-là : elle n'est pas jugée, et le constat qu'on en avait déjà fait est oublié.
 		 *
-		 * Rend les courses nouvellement constatées, pour le journal, et si les constats `ghost` sont
-		 * suspendus faute de véhicule mis à jour (cf. {@link MISSED_TRIP_VEHICLE_SILENCE}).
+		 * Rend les courses nouvellement constatées, pour le journal, et si les constats sont suspendus faute
+		 * de véhicule mis à jour (cf. {@link MISSED_TRIP_VEHICLE_SILENCE}).
 		 */
 		evaluate({
-			present,
+			departsAt,
+			arrivesAt,
 			tripFeedHealthy,
 			judged,
 			exempt,
 			nowSeconds,
 		}: {
-			present: ReadonlyMap<string, boolean>;
+			departsAt: (run: ServiceRun) => number | undefined;
+			arrivesAt: (run: ServiceRun) => number | undefined;
 			tripFeedHealthy: boolean;
 			judged: (tripId: string, midnight: number) => boolean;
 			exempt: (tripId: string, midnight: number) => boolean;
 			nowSeconds: number;
-		}): { detected: MissedTrip[]; paused: boolean; ghostsPaused: boolean } {
+		}): { detected: MissedTrip[]; paused: boolean; orphansPaused: boolean } {
 			prune(nowSeconds);
 			const gtfs = staticGtfs.data;
 			const days = serviceDays(gtfs, [-1, 0]);
 
 			// Une course soustraite au constat n'est plus publiée supprimée, même constatée avant
-			// l'exemption — ou par un producteur qui ne la connaissait pas.
-			for (const [run, { tripId, date }] of missed) {
+			// l'exemption — ou par un producteur qui ne la connaissait pas. Une course qui a retrouvé un
+			// véhicule ne l'est plus non plus : le constat tombe, et se refera si elle le perd encore.
+			for (const [run, { tripId, date, reason }] of missed) {
+				// Supprimée à la main : elle ne tombe que rétablie.
+				if (reason === "manual") continue;
 				const midnight = days.find((day) => day.date === date)?.midnight;
-				if (midnight === undefined || !exempt(tripId, midnight)) continue;
+				const isExempt = midnight === undefined || exempt(tripId, midnight);
+				if (!isExempt && !isAttached(run, nowSeconds)) continue;
 				missed.delete(run);
 				restoredAt.delete(run);
 			}
 
-			// Une course partie qui annonce un écart roule : la preuve vaut même passée son heure d'arrivée,
-			// pour une course en retard qu'on aurait d'abord vue manquer.
-			for (const [run, deviates] of present) {
-				if (!deviates || served.has(run)) continue;
-				const { tripId, date } = splitRun(run);
-				const midnight = days.find((day) => day.date === date)?.midnight;
-				if (midnight !== undefined && hasDeparted(tripId, midnight, nowSeconds)) served.add(run);
-			}
-
 			const paused =
 				!tripFeedHealthy || vehicleFeedAt === undefined || nowSeconds - vehicleFeedAt > VEHICLE_FEED_SILENCE;
-			const ghostsPaused = ghostsSuspended(nowSeconds);
-			if (paused) return { detected: [], paused, ghostsPaused };
+			const orphansPaused = orphansSuspended(nowSeconds);
+			// Sans véhicule mis à jour, rien ne se constate : ce sera au retour du flux.
+			if (paused || orphansPaused) return { detected: [], paused, orphansPaused };
 
 			const detected: MissedTrip[] = [];
 			for (const { date, midnight, services } of days) {
 				for (const serviceId of services) {
 					for (const tripId of gtfs.serviceTrips.get(serviceId) ?? []) {
-						const departure = gtfs.tripDepartures.get(tripId);
-						const arrival = gtfs.tripArrivals.get(tripId);
-						if (departure === undefined || arrival === undefined) continue;
-						if (midnight + departure + MISSED_TRIP_GRACE > nowSeconds || midnight + arrival < nowSeconds) continue;
-
 						const run = tripRun(tripId, date);
-						if (served.has(run) || missed.has(run)) continue;
+						if (missed.has(run) || completed.has(run)) continue;
+
+						const departure = departsAt({ tripId, date });
+						const arrival = arrivesAt({ tripId, date });
+						if (departure === undefined || arrival === undefined) continue;
+						if (departure + MISSED_TRIP_GRACE > nowSeconds || arrival < nowSeconds) continue;
+
+						// Orpheline : jamais de véhicule, ou plus depuis ORPHAN_TRIP_DELAY.
+						const lastAttached = attachedAt.get(run);
+						if (lastAttached !== undefined && nowSeconds - lastAttached <= ORPHAN_TRIP_DELAY) continue;
 						if (networkOf(tripId) !== HOME_NETWORK || exempt(tripId, midnight) || !judged(tripId, midnight)) continue;
 
-						// Publiée, elle l'est sans écart — sinon elle aurait fait la preuve qu'elle roule.
-						const reason: MissedReason = present.has(run) ? "ghost" : "absent";
-						// Sans véhicule mis à jour, celle-là reste à juger : elle le sera au retour du flux.
-						if (reason === "ghost" && ghostsPaused) continue;
 						const schedule = scheduleOf(gtfs, tripId);
 						if (schedule === undefined) continue;
-						const trip: MissedTrip = { tripId, date, reason, detectedAt: nowSeconds, schedule };
+						const trip: MissedTrip = { tripId, date, reason: "orphan", detectedAt: nowSeconds, schedule };
 						missed.set(run, trip);
 						detected.push(trip);
 					}
 				}
 			}
 
-			return { detected, paused, ghostsPaused };
+			return { detected, paused, orphansPaused };
+		},
+
+		/**
+		 * Supprime la course à la main, pour sa journée : elle est publiée supprimée quoi qu'il arrive, jusqu'à
+		 * ce qu'on la rétablisse (cf. {@link setRestored}). Une course déjà constatée non honorée le devient
+		 * à la main ; rétablie, elle est de nouveau supprimée. `false` pour une course que le GTFS ne décrit
+		 * pas, ou déjà supprimée à la main et pas rétablie.
+		 */
+		cancelManually(run: ServiceRun, nowSeconds: number): boolean {
+			const key = tripRun(run.tripId, run.date);
+			const previous = missed.get(key);
+			if (previous?.reason === "manual" && !restoredAt.has(key)) return false;
+
+			const schedule = previous?.schedule ?? scheduleOf(staticGtfs.data, run.tripId);
+			if (schedule === undefined) return false;
+			missed.set(key, { tripId: run.tripId, date: run.date, reason: "manual", detectedAt: nowSeconds, schedule });
+			restoredAt.delete(key);
+			return true;
 		},
 
 		/** La course est-elle à publier supprimée ? */
@@ -292,7 +333,7 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Rest
 		 * pour une course qui n'est pas, ou plus, constatée non honorée.
 		 */
 		setRestored(run: string, restored: boolean, nowSeconds: number): boolean {
-			if (!isMissedRun(run)) return false;
+			if (!missed.has(run)) return false;
 			if (restored) restoredAt.set(run, restoredAt.get(run) ?? nowSeconds);
 			else restoredAt.delete(run);
 			return true;
@@ -300,9 +341,7 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Rest
 
 		/** Les courses non honorées de la journée, rétablies comprises. */
 		list(): (MissedTrip & { run: string; restoredAt: number | null })[] {
-			return [...missed]
-				.filter(([run]) => !served.has(run))
-				.map(([run, trip]) => ({ ...trip, run, restoredAt: restoredAt.get(run) ?? null }));
+			return [...missed].map(([run, trip]) => ({ ...trip, run, restoredAt: restoredAt.get(run) ?? null }));
 		},
 
 		/**
@@ -311,13 +350,12 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Rest
 		 * sont plus publiées supprimées faute de véhicule mis à jour (cf. {@link MISSED_TRIP_VEHICLE_SILENCE}).
 		 */
 		counts(nowSeconds: number): { cancelled: number; ongoing: number; restored: number; suspended: number } {
-			const days = serviceDays(staticGtfs.data, [-1, 0]);
+			const days = serviceDays(staticGtfs.data, [-1, 0, 1]);
 			let cancelled = 0;
 			let ongoing = 0;
 			let restored = 0;
 			let suspended = 0;
 			for (const [run, { date, schedule }] of missed) {
-				if (served.has(run)) continue;
 				if (restoredAt.has(run)) {
 					restored += 1;
 					continue;

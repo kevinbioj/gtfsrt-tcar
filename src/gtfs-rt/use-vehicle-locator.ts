@@ -77,6 +77,21 @@ export function useVehicleLocator(
 			return [...located];
 		},
 
+		/** Vrai si la course a un tracé sur lequel situer un véhicule — le dévié, s'il y en a un. */
+		hasRoute(tripId: string, nowSeconds: number): boolean {
+			const route = routeOf(staticGtfs.data, itineraries(), tripId, nowSeconds);
+			return route !== undefined && route.stops.length > 0;
+		},
+
+		/**
+		 * Quand le véhicule a été situé sur `tripId` pour la dernière fois, en secondes epoch, ou
+		 * `undefined` s'il ne l'a jamais été — ou plus depuis qu'on l'a situé sur une autre course.
+		 */
+		locatedAt(vehicleId: string, tripId: string): number | undefined {
+			const previous = located.get(vehicleId);
+			return previous?.tripId === tripId ? previous.at : undefined;
+		},
+
 		/**
 		 * Le prochain arrêt du véhicule sur `tripId`, ou `undefined` quand on ne sait pas le situer et
 		 * qu'on n'a rien de plus ancien à proposer. `position` est celle qui sera publiée, c'est-à-dire

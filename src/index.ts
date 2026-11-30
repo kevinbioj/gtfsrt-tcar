@@ -8,7 +8,6 @@ import {
 	ADMIN_USERNAME,
 	ALERT_CACHE_PATH,
 	ALERTS_POLL_INTERVAL,
-	BLOCK_BINDING_MARGIN,
 	BLOCK_CHANGE_CONFIRMATION,
 	DETOURS_DB_PATH,
 	FEED_FETCH_TIMEOUT,
@@ -20,14 +19,14 @@ import {
 	LEGACY_TRIP_UPDATES_URL,
 	LINE_CARTRIDGES_INTERVAL,
 	LINE_CARTRIDGES_URL,
-	MISSED_TRIP_EXEMPTIONS,
 	MISSED_TRIP_FEED_STALENESS,
-	NON_REALTIME_TRIPS,
+	OFF_ROUTE_LIMIT,
 	PORT,
 	PREFERRED_POSITION_STALENESS,
 	REALTIME_LINES,
 	RELAYED_NETWORKS,
 	ROAD_GRAPH_PATH,
+	RUN_OVER_MARGIN,
 	SERVICE_ALERTS_URL,
 	STATE_CACHE_PATH,
 	STATIC_GTFS_URL,
@@ -89,7 +88,7 @@ import {
 	useServiceAlerts,
 } from "./gtfs-rt/use-service-alerts.js";
 import { useServiceHistory, type VehicleObservation } from "./gtfs-rt/use-service-history.js";
-import { canonicalStopId, normalizeStopName, startTimeOf, useStaticGtfs } from "./gtfs-rt/use-static-gtfs.js";
+import { canonicalStopId, startTimeOf, useStaticGtfs } from "./gtfs-rt/use-static-gtfs.js";
 import { type RememberedStopTime, useStopTimeMemory } from "./gtfs-rt/use-stop-time-memory.js";
 import { useVehicleFleet } from "./gtfs-rt/use-vehicle-fleet.js";
 import { useVehicleLocator, type VehicleLocation } from "./gtfs-rt/use-vehicle-locator.js";
@@ -556,6 +555,10 @@ async function poll() {
 	let heldByLock = 0;
 	let heldByOther = 0;
 	let changingBlock = 0;
+	let finishedRuns = 0;
+	let regressions = 0;
+	/** Les véhicules dont la course vient d'être confirmée par la source, ce relevé-ci. */
+	const confirmed = new Set<string>();
 
 	/** Situe le véhicule sur la course indiquée, en comptant les échecs pour la ligne de synthèse. */
 	const locateOn = (vehicleId: string, tripId: string, position: GtfsRealtime.transit_realtime.IPosition) => {
@@ -755,25 +758,34 @@ async function poll() {
 			continue;
 		}
 
-		// Le SAE prête volontiers à un véhicule la course d'un autre qui la tient toujours : un bus en
-		// retard se voit attribuer celle du bus qui le rattrape, et les deux la réclament ensemble — le
-		// flux, qui n'en publie qu'une entité, sort l'un ou l'autre au gré des relevés. La relayer
-		// mettrait deux véhicules sur une course, et aucun sur celle que le premier assure vraiment.
-		//
-		// Le véhicule déjà publié sur la course la garde donc tant qu'il la réclame encore, et
-		// l'arrivant n'en voit que sa position rafraîchie, sur la course qu'on lui connaissait. Elle ne
-		// change de main que si son titulaire sort du feed, ou si la source lui en a prêté une autre :
-		// une permutation de services décidée par la régulation passe ainsi en deux relevés. L'ancien
-		// titulaire perd alors la course sur-le-champ, et reste publié sans course jusqu'à ce que la
-		// sienne lui soit confirmée : une course n'a jamais deux véhicules. Un titulaire dont on ignore
-		// ce qu'il réclame — publié avant un redémarrage — la garde.
 		// Un bus reste sur sa voiture. Le SAE qui lui prête la course d'une autre se trompe presque
 		// toujours, et le temps de quelques relevés : on ne l'y croit qu'au bout de
 		// {@link BLOCK_CHANGE_CONFIRMATION} d'annonces sans retour à sa voiture, et seule sa position est
 		// rafraîchie d'ici là. La voiture ne le lie que tant que sa course n'est pas finie (cf.
-		// {@link BLOCK_BINDING_MARGIN}) ; une course sans voiture ne lie rien, ni n'est liée.
+		// {@link RUN_OVER_MARGIN}) ; une course sans voiture ne lie rien, ni n'est liée.
+		//
+		// Deux annonces sont écartées d'emblée, seule la position étant rafraîchie :
+		//  - une course finie (cf. `runIsOver`). Le SAE garde un véhicule sur sa course achevée bien après
+		//    son terminus ; le balayage de fin de relevé la lui retire ;
+		//  - une course de sa voiture qui précède la sienne, et dont l'arrivée est passée. Au terminus, le
+		//    flux porte la course qu'il vient d'achever à côté de celle qu'il entame, et sort parfois la
+		//    première : le bus y revenait par intermittence, jusqu'à vingt minutes après être reparti.
+		if (run !== undefined && runIsOver(run.tripId, run.date, candidateDays, nowSeconds)) {
+			finishedRuns += 1;
+			if (registry.refresh(vehicleId, movedPosition, timestamp, occupancyStatus, relocate(vehicleId, movedPosition)))
+				refreshed += 1;
+			continue;
+		}
+
 		if (run !== undefined) {
 			const current = registry.run(vehicleId);
+			if (current !== undefined && precedesFinished(run, current, candidateDays, nowSeconds)) {
+				regressions += 1;
+				if (registry.refresh(vehicleId, movedPosition, timestamp, occupancyStatus, relocate(vehicleId, movedPosition)))
+					refreshed += 1;
+				continue;
+			}
+
 			const currentVoiture = current === undefined ? undefined : voitureOf(current.tripId, current.date);
 			const claimedVoiture = voitureOf(run.tripId, run.date);
 			const bound =
@@ -809,6 +821,18 @@ async function poll() {
 			}
 		}
 
+		// Le SAE prête volontiers à un véhicule la course d'un autre qui la tient toujours : un bus en
+		// retard se voit attribuer celle du bus qui le rattrape, et les deux la réclament ensemble — le
+		// flux, qui n'en publie qu'une entité, sort l'un ou l'autre au gré des relevés. La relayer
+		// mettrait deux véhicules sur une course, et aucun sur celle que le premier assure vraiment.
+		//
+		// Le véhicule déjà publié sur la course la garde donc tant qu'il la réclame encore, et
+		// l'arrivant n'en voit que sa position rafraîchie, sur la course qu'on lui connaissait. Elle ne
+		// change de main que si son titulaire sort du feed, ou si la source lui en a prêté une autre :
+		// une permutation de services décidée par la régulation passe ainsi en deux relevés. L'ancien
+		// titulaire perd alors la course sur-le-champ, et reste publié sans course jusqu'à ce que la
+		// sienne lui soit confirmée : une course n'a jamais deux véhicules. Un titulaire dont on ignore
+		// ce qu'il réclame — publié avant un redémarrage — la garde.
 		if (run !== undefined) {
 			const claimed = tripRun(run.tripId, run.date);
 			announcedRuns.set(vehicleId, claimed);
@@ -839,6 +863,7 @@ async function poll() {
 		const location = locateOn(vehicleId, tripId, movedPosition);
 
 		published += 1;
+		confirmed.add(vehicleId);
 		registry.publish(
 			vehicleId,
 			{
@@ -868,13 +893,42 @@ async function poll() {
 		);
 	}
 
-	// Une course que le feed publie avec un véhicule roule (cf. `useMissedTrips`) : on la lit dans ce qui
-	// sort, toutes corrections faites — exemplaire du jour, ligne confirmée, mouvement constaté, retour au
-	// dépôt écarté —, et non dans ce que la source raconte, qui prête volontiers à un véhicule la course
-	// d'une autre ligne. Un véhicule dont seule la position est rafraîchie garde la course déjà publiée.
-	for (const { trip } of registry.publishable(nowSeconds).values()) {
-		if (trip?.tripId && trip.startDate)
-			missedTrips.observeVehicle({ tripId: trip.tripId, date: trip.startDate }, candidateDays, nowSeconds);
+	// Ce que les règles du relevé ne voient pas, faute d'annonce à juger : un véhicule ne garde pas une
+	// course finie, ni une qu'il ne suit plus — loin de son tracé depuis {@link OFF_ROUTE_LIMIT} sans que
+	// la source la lui confirme —, et une course n'a jamais deux véhicules (cf. `dedupe`). Il sort alors
+	// sans course, jusqu'à ce que la source lui en confirme une.
+	let dropped = 0;
+	for (const { vehicleId, tripId, date, assignedAt, movedAt } of registry.assignments(nowSeconds)) {
+		const over = runIsOver(tripId, date, candidateDays, nowSeconds);
+		const lastOnRoute = vehicleLocator.locatedAt(vehicleId, tripId) ?? assignedAt;
+		const offRoute =
+			!confirmed.has(vehicleId) &&
+			vehicleLocator.hasRoute(tripId, nowSeconds) &&
+			movedAt - lastOnRoute > OFF_ROUTE_LIMIT;
+		if (!over && !offRoute) continue;
+
+		registry.release(vehicleId);
+		dropped += 1;
+		console.log(
+			`\t⊘ ${vehicleId.padEnd(4, " ")}  course ${tripId} retirée : ${over ? "finie" : `hors tracé depuis ${Math.round((movedAt - lastOnRoute) / 60)} min`}.`,
+		);
+	}
+	for (const { vehicleId, tripId, keptBy } of registry.dedupe(nowSeconds)) {
+		dropped += 1;
+		console.log(`\t⊘ ${vehicleId.padEnd(4, " ")}  course ${tripId} retirée : reprise par ${keptBy}.`);
+	}
+
+	// Une course que le feed publie avec un véhicule a son véhicule (cf. `useMissedTrips`) : on la lit
+	// dans ce qui sort, toutes corrections faites — exemplaire du jour, ligne confirmée, mouvement
+	// constaté, retour au dépôt écarté —, et non dans ce que la source raconte, qui prête volontiers à un
+	// véhicule la course d'une autre ligne. Un véhicule dont seule la position est rafraîchie garde la
+	// course déjà publiée. Celui qu'on situe en route vers le dernier arrêt, ou à quai, l'a finie.
+	for (const { trip, currentStopSequence } of registry.publishable(nowSeconds).values()) {
+		if (!trip?.tripId || !trip.startDate) continue;
+		const terminus = staticGtfs.data.tripStopSequences.get(trip.tripId)?.at(-1)?.stopSequence;
+		const atTerminus =
+			terminus !== undefined && typeof currentStopSequence === "number" && currentStopSequence >= terminus;
+		missedTrips.observeVehicle({ tripId: trip.tripId, date: trip.startDate }, atTerminus, nowSeconds);
 	}
 	// L'historique les lit au même endroit, et pour la même raison : c'est le véhicule publié qui a
 	// réalisé la course, pas celui que la source lui prête. Les réseaux relayés s'y ajoutent tels qu'on
@@ -911,7 +965,7 @@ async function poll() {
 	);
 
 	console.log(
-		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyOnly.length} known only to it, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${changingBlock} awaiting a block change, ${unlocated} unlocated, ${forgotten} forgotten).`,
+		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyOnly.length} known only to it, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${changingBlock} awaiting a block change, ${finishedRuns} on a finished trip, ${regressions} back on a previous trip, ${dropped} trips dropped, ${unlocated} unlocated, ${forgotten} forgotten).`,
 	);
 }
 
@@ -926,14 +980,54 @@ function voitureOf(tripId: string, date: string): string | undefined {
 }
 
 /**
- * Vrai si la course est derrière le véhicule : son arrivée théorique, posée sur sa journée de service,
- * est passée de plus de {@link BLOCK_BINDING_MARGIN}. Une course dont on ignore l'arrivée, ou la
- * journée, l'est aussi : elle ne lie plus rien.
+ * L'arrivée de la course à son terminus, en secondes epoch : la plus tardive de la théorique, posée sur
+ * sa journée de service, et de celle qu'annoncent ses trip updates. `undefined` quand on ignore son
+ * horaire, ou sa journée.
  */
-function runIsOver(tripId: string, date: string, days: readonly ServiceDay[], nowSeconds: number): boolean {
+function runArrival(tripId: string, date: string, days: readonly ServiceDay[]): number | undefined {
 	const midnight = days.find((day) => day.date === date)?.midnight;
 	const arrival = staticGtfs.data.tripArrivals.get(tripId);
-	return midnight === undefined || arrival === undefined || nowSeconds > midnight + arrival + BLOCK_BINDING_MARGIN;
+	if (midnight === undefined || arrival === undefined) return undefined;
+
+	const last = store.tripUpdates.get(`ET:${HOME_NETWORK}:${tripId.split(":").at(-1)}:${date}`)?.stopTimeUpdate?.at(-1);
+	const announced = Number(last?.arrival?.time ?? last?.departure?.time ?? 0);
+	return Math.max(midnight + arrival, announced);
+}
+
+/**
+ * Vrai si la course est derrière le véhicule : son arrivée (cf. `runArrival`) est passée de plus de
+ * {@link RUN_OVER_MARGIN}. Une course dont on ignore l'arrivée ne l'est jamais : rien ne permet de le dire.
+ */
+function runIsOver(tripId: string, date: string, days: readonly ServiceDay[], nowSeconds: number): boolean {
+	const arrival = runArrival(tripId, date, days);
+	return arrival !== undefined && nowSeconds > arrival + RUN_OVER_MARGIN;
+}
+
+/**
+ * Vrai si `claimed` est une course de la même voiture que `current` qui part avant elle, et dont
+ * l'arrivée est passée : le véhicule l'a achevée, il n'y revient pas (cf. `poll`).
+ */
+function precedesFinished(
+	claimed: ServiceRun,
+	current: ServiceRun,
+	days: readonly ServiceDay[],
+	nowSeconds: number,
+): boolean {
+	const voiture = voitureOf(claimed.tripId, claimed.date);
+	if (voiture === undefined || voiture !== voitureOf(current.tripId, current.date)) return false;
+
+	const departureOf = ({ tripId, date }: ServiceRun) => {
+		const midnight = days.find((day) => day.date === date)?.midnight;
+		const departure = staticGtfs.data.tripDepartures.get(tripId);
+		return midnight === undefined || departure === undefined ? undefined : midnight + departure;
+	};
+	const claimedDeparture = departureOf(claimed);
+	const currentDeparture = departureOf(current);
+	if (claimedDeparture === undefined || currentDeparture === undefined || claimedDeparture >= currentDeparture)
+		return false;
+
+	const arrival = runArrival(claimed.tripId, claimed.date, days);
+	return arrival !== undefined && nowSeconds > arrival;
 }
 
 /**
@@ -990,48 +1084,22 @@ function describeLocation(location: VehicleLocation | undefined): string {
 }
 
 /**
- * La source a-t-elle un vrai temps réel pour cette course TCAR ? Il faut que sa ligne en ait un
- * (cf. `REALTIME_LINES`), et que son parcours n'en soit pas écarté (cf. `NON_REALTIME_TRIPS`).
+ * La source a-t-elle un vrai temps réel pour cette course TCAR ? Il faut que sa ligne en ait un (cf.
+ * `REALTIME_LINES`), et que la course ne soit pas sous-traitée à TNI (cf. `isTniBlock`) : ses bus ne
+ * sont pas dans le SAE TCAR. Une course que le GTFS statique ne connaît pas suit sa ligne.
  */
 function hasSourceRealtime(lineId: string, tripId: string | null | undefined): boolean {
-	if (!REALTIME_LINES.has(lineId)) return false;
-	const excluded = NON_REALTIME_TRIPS.get(lineId);
-	if (excluded === undefined || !tripId) return true;
-	const gtfs = staticGtfs.data;
-	const trip = gtfs.trips.get(tripId);
-	if (trip === undefined) return true;
-	const stops = gtfs.tripStopSequences.get(tripId);
-	const nameOf = (stopId: string | undefined) => (stopId === undefined ? undefined : gtfs.stopNames.get(stopId)) ?? "";
-	const origin = nameOf(stops?.[0]?.stopId);
-	const destination = nameOf(stops?.at(-1)?.stopId);
-	const matches = (name: string, stopName: string) =>
-		stopName !== "" && normalizeStopName(name) === normalizeStopName(stopName);
-	return !excluded({
-		tripId,
-		serviceId: trip.serviceId,
-		directionId: trip.directionId,
-		origin,
-		destination,
-		headsign: trip.headsign,
-		departure: startTimeOf(gtfs, tripId) ?? "",
-		from: (name) => matches(name, origin),
-		to: (name) => matches(name, destination),
-	});
+	return REALTIME_LINES.has(lineId) && !(tripId && isTniBlock(tripId));
 }
 
 /**
- * La course est-elle soustraite au constat des courses non honorées, sa journée de service tombant un
- * jour où le SAE de sa ligne est en panne (cf. {@link MISSED_TRIP_EXEMPTIONS}) ? `midnight` est le
- * minuit de Paris de cette journée.
+ * La course est-elle portée par une voiture TNI — `block_id` « TNI:06-1 » —, c'est-à-dire sous-traitée ?
+ * Ses bus ne sont pas dans le temps réel TCAR, et ne le seront pas : ils relèveront de celui de TNI, le
+ * jour où il existera. La course n'a donc ni véhicule publié depuis le SAE, ni trip update au-delà de
+ * ses suppressions d'arrêt (cf. `hasSourceRealtime`), et n'est jamais constatée non honorée.
  */
-function isMissedTripExempt(tripId: string, midnight: number): boolean {
-	const lineId = staticGtfs.data.trips.get(tripId)?.routeId.split(":").at(-1);
-	const days = lineId === undefined ? undefined : MISSED_TRIP_EXEMPTIONS.get(lineId);
-	if (days === undefined) return false;
-	const dayOfWeek = Temporal.Instant.fromEpochMilliseconds(midnight * 1000).toZonedDateTimeISO(
-		"Europe/Paris",
-	).dayOfWeek;
-	return days.includes(dayOfWeek);
+function isTniBlock(tripId: string): boolean {
+	return staticGtfs.data.trips.get(tripId)?.blockId.startsWith("TNI:") ?? false;
 }
 
 /**
@@ -1400,8 +1468,14 @@ async function pollTripUpdates() {
 				realtimeTrips += 1;
 			} else {
 				// Ni temps réel ni suppression : la course se réduirait au NO_DATA de son premier arrêt, qui
-				// n'apprend rien de plus que l'horaire théorique.
-				if (!hasSkippedStops(entity.tripUpdate)) continue;
+				// n'apprend rien de plus que l'horaire théorique. Sauf supprimée à la main : elle sort alors
+				// supprimée (cf. `homeEntityIds`), le théorique ne la reconstruisant pas — la source la couvre.
+				const cancelled =
+					network === HOME_NETWORK &&
+					!!resolvedTripId &&
+					!!startDate &&
+					missedTrips.isCancelled(resolvedTripId, startDate);
+				if (!hasSkippedStops(entity.tripUpdate) && !cancelled) continue;
 				declareNoRealtime(
 					entity.tripUpdate,
 					resolvedTripId ? staticGtfs.data.tripStopSequences.get(resolvedTripId) : undefined,
@@ -1414,14 +1488,18 @@ async function pollTripUpdates() {
 		}
 
 		// Les courses qui ne circulent pas faute de matériel. Le constat ne se fait que sur un flux SAE
-		// qui a répondu ce tour-ci, frais et non vide : faute de quoi toutes passeraient pour absentes.
-		const { detected, paused, ghostsPaused } = missedTrips.evaluate({
-			present: presentRuns,
+		// qui a répondu ce tour-ci, frais et non vide : faute de quoi toutes passeraient pour absentes. Le
+		// départ et l'arrivée sont ceux qu'annoncent les trip updates tout juste relevés, à défaut les
+		// théoriques : une course qui part en retard n'est pas orpheline à l'heure.
+		const { detected, paused, orphansPaused } = missedTrips.evaluate({
+			departsAt: (run) => departureOf(run, candidateDays),
+			arrivesAt: (run) => runArrival(run.tripId, run.date, candidateDays),
 			tripFeedHealthy: isFreshFeed(feed, nowSeconds),
 			judged: (tripId, midnight) =>
 				hasSourceRealtime(staticGtfs.data.trips.get(tripId)?.routeId.split(":").at(-1) ?? "", tripId) &&
 				!isCancelled(modificationIndex.cancelIndex, staticGtfs.data, tripId, midnight),
-			exempt: isMissedTripExempt,
+			// Une course sous-traitée à TNI n'est jamais jugée, et un constat déjà fait sur elle tombe.
+			exempt: (tripId) => isTniBlock(tripId),
 			nowSeconds,
 		});
 		for (const trip of detected) console.log(`\t➔ ${describeMissedTrip(trip)}`);
@@ -1462,7 +1540,7 @@ async function pollTripUpdates() {
 
 		const missedCounts = missedTrips.counts(nowSeconds);
 		console.log(
-			`✓ ${store.tripUpdates.size} trip updates (${[...sourceTrips].map(([network, count]) => `${count} ${network}`).join(", ")} from sources; ${realtimeTrips} realtime, ${scheduleOnly} source without realtime, ${cancelledTrips} source cancelled, ${scheduled.size} rebuilt from schedule, ${store.tripDepartures.size} departures announced, ${unresolvedTrips} unresolved trips, ${legacyTrips} relayed from the legacy feed, ${discardedLegacyTrips} legacy trips discarded, ${missedCounts.cancelled} missed (${missedCounts.ongoing} in progress)${missedCounts.restored > 0 ? ` + ${missedCounts.restored} restored` : ""}${missedCounts.suspended > 0 ? ` + ${missedCounts.suspended} suspended` : ""}${paused ? ", missed-trip detection paused" : ghostsPaused ? ", ghost detection paused (no vehicle updated)" : ""}).`,
+			`✓ ${store.tripUpdates.size} trip updates (${[...sourceTrips].map(([network, count]) => `${count} ${network}`).join(", ")} from sources; ${realtimeTrips} realtime, ${scheduleOnly} source without realtime, ${cancelledTrips} source cancelled, ${scheduled.size} rebuilt from schedule, ${store.tripDepartures.size} departures announced, ${unresolvedTrips} unresolved trips, ${legacyTrips} relayed from the legacy feed, ${discardedLegacyTrips} legacy trips discarded, ${missedCounts.cancelled} missed (${missedCounts.ongoing} in progress)${missedCounts.restored > 0 ? ` + ${missedCounts.restored} restored` : ""}${missedCounts.suspended > 0 ? ` + ${missedCounts.suspended} suspended` : ""}${paused ? ", missed-trip detection paused" : orphansPaused ? ", missed-trip detection paused (no vehicle updated)" : ""}).`,
 		);
 
 		rebuildDetourEntities();
@@ -1611,7 +1689,7 @@ function describeMissedTrip({ tripId, reason }: MissedTrip): string {
 			? "?"
 			: `${String(Math.floor(departure / 3600)).padStart(2, "0")}:${String(Math.floor((departure % 3600) / 60)).padStart(2, "0")}`;
 	const line = meta === undefined ? "?" : (staticGtfs.data.routeNames.get(meta.routeId) ?? meta.routeId);
-	const why = reason === "absent" ? "aucun trip update" : "trip update retard=0 + pas de véhicule rattaché";
+	const why = reason === "manual" ? "supprimée à la main" : "sans véhicule rattaché";
 	return `${tripId} (${line} ${clock} → ${meta?.headsign ?? "?"}) non honorée : ${why}.`;
 }
 

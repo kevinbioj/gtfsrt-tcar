@@ -15,8 +15,8 @@ export const STATUSES: Record<CourseStatus, { label: string; box: string; style?
 };
 
 export const REASONS: Record<MissedReason, string> = {
-	absent: "aucun trip update",
-	ghost: "trip update retard=0 + pas de véhicule rattaché",
+	orphan: "sans véhicule rattaché",
+	manual: "supprimée à la main",
 };
 
 /** Une ligne et son nom long : « F7 - Hôtel de Ville de Sotteville <> Campulley ». */

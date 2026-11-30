@@ -131,19 +131,63 @@ const MIGRATIONS: readonly string[] = [
 		PRIMARY KEY (course_uid, vehicle_id, stop_sequence)
 	) STRICT, WITHOUT ROWID;
 	`,
+	`
+	-- Un véhicule retiré à la main d'une course (cf. dismissVehicle) : il n'y est plus jamais inscrit.
+	CREATE TABLE course_vehicle_dismissals (
+		course_uid   INTEGER NOT NULL REFERENCES courses (course_uid),
+		vehicle_id   TEXT    NOT NULL,
+		dismissed_at INTEGER NOT NULL,
+		PRIMARY KEY (course_uid, vehicle_id)
+	) STRICT, WITHOUT ROWID;
+	`,
+	`
+	-- Les courses supprimées à la main (motif « manual », cf. cancelManually) : SQLite ne modifie pas une
+	-- contrainte, la table se recrée.
+	CREATE TABLE course_misses_v2 (
+		course_uid  INTEGER PRIMARY KEY REFERENCES courses (course_uid),
+		reason      TEXT    NOT NULL CHECK (reason IN ('absent', 'ghost', 'manual')),
+		detected_at INTEGER NOT NULL,
+		-- Rétablie par l'exploitant ; NULL : publiée supprimée.
+		restored_at INTEGER
+	) STRICT;
+	INSERT INTO course_misses_v2 SELECT course_uid, reason, detected_at, restored_at FROM course_misses;
+	DROP TABLE course_misses;
+	ALTER TABLE course_misses_v2 RENAME TO course_misses;
+	`,
+	`
+	-- « absent » et « ghost » ne font plus qu'un : la course est partie sans véhicule rattaché (« orphan »,
+	-- cf. useMissedTrips). La table se recrée pour la contrainte.
+	CREATE TABLE course_misses_v3 (
+		course_uid  INTEGER PRIMARY KEY REFERENCES courses (course_uid),
+		reason      TEXT    NOT NULL CHECK (reason IN ('orphan', 'manual')),
+		detected_at INTEGER NOT NULL,
+		-- Rétablie par l'exploitant ; NULL : publiée supprimée.
+		restored_at INTEGER
+	) STRICT;
+	INSERT INTO course_misses_v3
+		SELECT course_uid, CASE reason WHEN 'manual' THEN 'manual' ELSE 'orphan' END, detected_at, restored_at
+		FROM course_misses;
+	DROP TABLE course_misses;
+	ALTER TABLE course_misses_v3 RENAME TO course_misses;
+	`,
 ];
 
 /**
  * Ce qu'il est advenu d'une course :
  *
- *  - `planned` : à réaliser — elle n'est pas partie, ou vient de partir sans qu'on en sache rien encore ;
- *  - `running` : en cours — partie, un véhicule la porte en ce moment, ou elle annonce un écart à l'horaire ;
- *  - `done` : réalisée — un véhicule l'a portée une fois partie, ou elle a annoncé un écart ;
- *  - `cancelled` : supprimée — par une modification, ou constatée non honorée et non rétablie ;
- *  - `unobserved` : sans donnée — arrivée à son terminus sans que rien ne dise qu'elle ait roulé.
+ *  - `planned` : à réaliser — son heure de départ n'est pas passée ;
+ *  - `running` : en cours — si et seulement si son heure de départ est passée et qu'un véhicule y est
+ *    rattaché en ce moment ;
+ *  - `done` : réalisée — un véhicule l'a portée jusqu'à son terminus, ou jusqu'à son heure d'arrivée ;
+ *  - `cancelled` : supprimée — par une modification, ou constatée orpheline (cf. `useMissedTrips`) et
+ *    non rétablie ;
+ *  - `unobserved` : sans donnée — partie sans véhicule rattaché en ce moment, et rien de ce qui
+ *    précède : elle attend un véhicule, ou n'a rien dit d'elle jusqu'à son arrivée.
  *
- * Ce qu'on a vu rouler l'emporte sur toute suppression : une course constatée non honorée à laquelle
- * un véhicule s'est rattaché en retard a été réalisée.
+ * Un écart à l'horaire dans les trip updates ne dit plus rien : seul le véhicule rattaché compte. Ce qu'on
+ * a vu rouler l'emporte sur une suppression plus ancienne : une course constatée orpheline à laquelle un
+ * véhicule s'est rattaché ensuite a été réalisée — sauf à la perdre de nouveau, et le constat refait la
+ * dit alors supprimée.
  */
 export type CourseStatus = "planned" | "running" | "done" | "cancelled" | "unobserved";
 
@@ -203,14 +247,15 @@ export type HistoryCourse = {
 	status: CourseStatus;
 	/**
 	 * Le véhicule qui la porte en ce moment, celui qui l'a menée à son terme — le dernier, quand un autre
-	 * a relayé un véhicule tombé en rade —, ou celui qui l'attend ; `null` sans lui.
+	 * a relayé un véhicule tombé en rade —, ou celui qui la portait avant qu'on le perde de vue ; `null`
+	 * sans lui. Un véhicule qui attend la course à son terminus n'y est pas encore rattaché.
 	 */
 	vehicleId: string | null;
 	/** Tous ceux qu'on y a vus, dans l'ordre où ils l'ont prise. */
 	vehicles: CourseVehicle[];
 	/** La suppression qui l'a touchée — même démentie depuis par un véhicule, ou rétablie. */
 	cancellation: CourseCancellation | null;
-	/** Elle a annoncé un écart à l'horaire, preuve qu'elle roulait même sans véhicule rattaché. */
+	/** Elle a annoncé un écart à l'horaire — un renseignement : seul un véhicule rattaché dit qu'elle roule. */
 	realtimeSeen: boolean;
 };
 
@@ -394,13 +439,20 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 			 UNION SELECT stop_id FROM course_passages WHERE course_uid = ?1)`,
 		),
 		line: db.prepare("SELECT route_id, name, long_name, color, text_color, sort_order FROM lines WHERE route_id = ?"),
+		dismissals: db.prepare("SELECT course_uid, vehicle_id FROM course_vehicle_dismissals"),
+		insertDismissal: db.prepare(
+			`INSERT INTO course_vehicle_dismissals (course_uid, vehicle_id, dismissed_at) VALUES (?, ?, ?)
+			 ON CONFLICT DO NOTHING`,
+		),
+		deleteVehicle: db.prepare("DELETE FROM course_vehicles WHERE course_uid = ? AND vehicle_id = ?"),
+		deletePassages: db.prepare("DELETE FROM course_passages WHERE course_uid = ? AND vehicle_id = ?"),
 		setRealtime: db.prepare(
 			"UPDATE courses SET realtime_from = COALESCE(realtime_from, ?), realtime_to = ? WHERE course_uid = ?",
 		),
 		upsertMiss: db.prepare(
 			`INSERT INTO course_misses (course_uid, reason, detected_at, restored_at) VALUES (?, ?, ?, ?)
 			 ON CONFLICT (course_uid) DO UPDATE SET reason = excluded.reason,
-			 detected_at = MIN(detected_at, excluded.detected_at), restored_at = excluded.restored_at`,
+			 detected_at = excluded.detected_at, restored_at = excluded.restored_at`,
 		),
 		dayLines: db.prepare(
 			`SELECT l.route_id, l.name, l.long_name, l.color, l.text_color, l.sort_order FROM lines l
@@ -460,10 +512,18 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 	 * de sa position et celui du relevé : c'est de là qu'on date les arrêts qu'il franchit au relevé suivant.
 	 */
 	const tracks = new Map<string, { sequence: number; stopped: boolean; at: number; seenAt: number }>();
-	/** Course → le dernier relevé où elle annonçait un écart à l'horaire. */
-	const liveRealtime = new Map<number, number>();
 	/** Course → ce qui est écrit de son constat de non-honneur, pour ne réécrire que ce qui change. */
 	const missWrites = new Map<number, string>();
+
+	/**
+	 * « course|véhicule » des affectations retirées à la main (cf. `dismissVehicle`) : le véhicule n'y est
+	 * plus inscrit, même s'il la porte encore dans le feed.
+	 */
+	const dismissed = new Set(
+		(statements.dismissals.all() as { course_uid: number; vehicle_id: string }[]).map(
+			({ course_uid, vehicle_id }) => `${course_uid}|${vehicle_id}`,
+		),
+	);
 
 	/** Un écrivain de l'historique : d'un bloc, et sans jamais faire échouer l'appelant. */
 	const write = <T extends unknown[]>(label: string, run: (...args: T) => void) => {
@@ -618,7 +678,7 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 		for (const map of [vehicleWrites, tracks]) {
 			for (const key of map.keys()) if (!keeps(Number(key.split("|")[0]))) map.delete(key);
 		}
-		for (const map of [realtimeWrites, live, liveRealtime, missWrites]) {
+		for (const map of [realtimeWrites, live, missWrites]) {
 			for (const uid of map.keys()) if (!keeps(uid)) map.delete(uid);
 		}
 	};
@@ -789,34 +849,37 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 		const liveVehicle = [...(live.get(row.course_uid) ?? [])]
 			.filter(([, presence]) => nowSeconds - presence.at <= HISTORY_LIVE_WINDOW)
 			.sort(([, a], [, b]) => b.since - a.since)[0]?.[0];
-		// Le SAE publie encore un moment, avec leur retard, des courses arrivées : un écart à l'horaire ne
-		// dit qu'une course roule en ce moment que jusqu'à son arrivée théorique. Au-delà, seul un
-		// véhicule qui la porte encore le dit.
-		const realtimeAt = liveRealtime.get(row.course_uid);
-		const liveRealtimeSeen =
-			realtimeAt !== undefined && nowSeconds - realtimeAt <= HISTORY_LIVE_WINDOW * 2 && nowSeconds < arrivesAt;
 		const departed = departsAt <= nowSeconds;
 		const realtimeSeen = row.realtime_from !== null;
 
+		// Ceux qui l'ont portée une fois partie, et jusqu'où : un véhicule vu en route vers son terminus,
+		// ou à quai, l'a menée à son terme.
+		const riders = seen.filter((vehicle) => vehicle.last_seen_at >= departsAt);
+		const lastRiddenAt = Math.max(Number.NEGATIVE_INFINITY, ...riders.map((vehicle) => vehicle.last_seen_at));
+		const reachedTerminus = riders.some((vehicle) => vehicle.last_stop_id === row.destination_stop_id);
+		// Un constat d'orpheline tient tant qu'aucun véhicule n'y a été vu depuis ; l'exploitant qui la
+		// rétablit le lève.
+		const missActive = miss !== undefined && miss.restored_at === null && miss.detected_at > lastRiddenAt;
+
 		let status: CourseStatus;
 		let vehicleId: string | null = null;
-		if (departed && (liveVehicle !== undefined || liveRealtimeSeen)) {
+		if (departed && liveVehicle !== undefined) {
 			status = "running";
-			vehicleId = liveVehicle ?? rode.at(-1)?.vehicleId ?? null;
-		} else if (rode.length > 0 || realtimeSeen) {
-			// Vue rouler mais plus en ce moment : réalisée une fois l'heure d'arrivée passée ; en cours
-			// d'ici là — le SAE perd des véhicules qui roulent bel et bien.
-			status = nowSeconds < arrivesAt ? "running" : "done";
+			vehicleId = liveVehicle;
+		} else if (rode.length > 0 && !missActive && (reachedTerminus || nowSeconds >= arrivesAt)) {
+			status = "done";
 			// Celui qui l'a menée à son terme.
 			vehicleId = rode.at(-1)?.vehicleId ?? null;
-		} else if (cancellation !== null && (cancellation.cause === "modification" || cancellation.restoredAt === null)) {
+		} else if (missActive || (row.cancelled === 1 && rode.length === 0)) {
 			status = "cancelled";
-		} else if (nowSeconds < arrivesAt) {
+		} else if (!departed) {
 			status = "planned";
-			// Le véhicule qui l'attend à son terminus, s'il y en a un.
-			vehicleId = liveVehicle ?? [...legs].sort((a, b) => b.lastSeenAt - a.lastSeenAt)[0]?.vehicleId ?? null;
+			// Parti en avance de son terminus, il la porte déjà.
+			vehicleId = liveVehicle ?? null;
 		} else {
 			status = "unobserved";
+			// Celui qui la portait, perdu de vue depuis.
+			vehicleId = rode.at(-1)?.vehicleId ?? null;
 		}
 
 		return {
@@ -867,8 +930,8 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 		/**
 		 * Les véhicules que le feed publie sur une course, à ce relevé des positions, et le quai où il les
 		 * situe : toutes corrections faites, comme pour les courses non honorées (cf. `observeVehicle` de
-		 * `useMissedTrips`). Un véhicule qui n'attend pas encore sa course, ou qui y reste bien après son
-		 * arrivée, n'en dit rien (cf. {@link HISTORY_OBSERVATION_SLACK}).
+		 * `useMissedTrips`). Il n'est rattaché à la course qu'une fois parti de son terminus ; un véhicule
+		 * qui y reste bien après son arrivée n'en dit rien (cf. {@link HISTORY_OBSERVATION_SLACK}).
 		 *
 		 * Un véhicule qui tombe en rade cesse d'être publié — il ne bouge plus (cf. `useMovementTracker`) —,
 		 * et celui qui reprend la course y paraît à son tour : chacun garde d'où à où il l'a portée. Le
@@ -890,6 +953,20 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 				if (nowSeconds < departsAt - HISTORY_OBSERVATION_SLACK || nowSeconds > arrivesAt + HISTORY_OBSERVATION_SLACK)
 					continue;
 
+				// Retiré à la main de cette course : il n'y est plus inscrit, quoi qu'en dise le feed.
+				if (dismissed.has(`${uid}|${vehicleId}`)) continue;
+
+				// Ses passages se suivent dès le terminus — c'est là que se date son départ —, mais il n'est
+				// rattaché à la course qu'une fois parti : situé au-delà du premier arrêt, ou, faute de le
+				// situer, passé l'heure de départ. Celui qui l'attend à quai ne l'a pas encore prise.
+				recordPassages(gtfs, uid, observation, nowSeconds);
+				const first = gtfs.tripStopSequences.get(run.tripId)?.[0]?.stopSequence;
+				const leftTerminus =
+					observation.stopSequence !== null && first !== undefined
+						? observation.stopSequence > first
+						: nowSeconds >= departsAt;
+				if (!leftTerminus) continue;
+
 				// Revu après plus d'une fenêtre d'absence, il repart d'une nouvelle présence : c'est ce qui
 				// départage, pendant une relève, celui qui arrive de celui qui reste en rade.
 				const onCourse = live.get(uid) ?? new Map<string, { since: number; at: number }>();
@@ -901,7 +978,6 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 
 				const key = `${uid}|${vehicleId}`;
 				const written = vehicleWrites.get(key);
-				recordPassages(gtfs, uid, observation, nowSeconds);
 				if (
 					written !== undefined &&
 					written.stopId === stopId &&
@@ -916,8 +992,9 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 		}),
 
 		/**
-		 * Les courses qui annoncent un écart à l'horaire, à ce relevé des trip updates : partie, une course
-		 * qui le fait roule (cf. `deviatesFromSchedule`).
+		 * Les courses qui annoncent un écart à l'horaire, à ce relevé des trip updates (cf.
+		 * `deviatesFromSchedule`). C'est un renseignement, pas une preuve qu'elle roule : seul un véhicule
+		 * rattaché le dit (cf. {@link CourseStatus}).
 		 */
 		observeRealtime: write("realtime observation", (runs: readonly ServiceRun[], nowSeconds: number) => {
 			for (const run of runs) {
@@ -925,7 +1002,6 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 				const course = uid === undefined ? undefined : active.get(uid);
 				if (uid === undefined || course === undefined || course.midnight + course.departure > nowSeconds) continue;
 
-				liveRealtime.set(uid, nowSeconds);
 				const written = realtimeWrites.get(uid);
 				if (written !== undefined && nowSeconds - written < HISTORY_WRITE_INTERVAL) continue;
 				statements.setRealtime.run(nowSeconds, nowSeconds, uid);
@@ -1002,6 +1078,37 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 			);
 
 			return { date, midnight, lines, routeId: line.routeId, courses };
+		},
+
+		/**
+		 * Retire un véhicule d'une course, à la main : son affectation et ses passages s'effacent, et il n'y
+		 * sera plus inscrit, même si le feed l'y publie encore — une affectation fausse que le SAE répète ne
+		 * revient pas au relevé suivant. Le feed, lui, n'en est pas touché. `false` quand le véhicule n'est
+		 * pas inscrit sur cette course ; une erreur d'écriture remonte à l'appelant.
+		 */
+		dismissVehicle(courseId: number, vehicleId: string, nowSeconds: number): boolean {
+			const seen = (statements.courseVehicles.all(courseId) as VehicleRow[]).some(
+				(vehicle) => vehicle.vehicle_id === vehicleId,
+			);
+			if (!seen) return false;
+
+			db.exec("BEGIN");
+			try {
+				statements.insertDismissal.run(courseId, vehicleId, nowSeconds);
+				statements.deletePassages.run(courseId, vehicleId);
+				statements.deleteVehicle.run(courseId, vehicleId);
+				db.exec("COMMIT");
+			} catch (cause) {
+				db.exec("ROLLBACK");
+				throw cause;
+			}
+
+			const key = `${courseId}|${vehicleId}`;
+			dismissed.add(key);
+			vehicleWrites.delete(key);
+			tracks.delete(key);
+			live.get(courseId)?.delete(vehicleId);
+			return true;
 		},
 
 		/** Une course de l'historique dans le détail ; `undefined` pour une course qu'il ne connaît pas. */

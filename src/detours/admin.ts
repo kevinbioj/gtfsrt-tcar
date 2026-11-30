@@ -7,7 +7,7 @@ import { basicAuth } from "hono/basic-auth";
 
 import type { AlertPeriod, DailyWindow } from "../ai/analyze-alert.js";
 import { ADMIN_UI_DIR, ROAD_ROUTING_MAX_EXPANSIONS, ROAD_SNAP_RADIUS } from "../config.js";
-import { serviceDay, serviceDays } from "../gtfs-rt/scheduled-trips.js";
+import { serviceDay, serviceDays, tripRun } from "../gtfs-rt/scheduled-trips.js";
 import { type MissedTrips, splitRun } from "../gtfs-rt/use-missed-trips.js";
 import {
 	alertSourceKey,
@@ -24,18 +24,21 @@ import { courseKey, normalizeStopName, type RoutePattern, type StaticGtfs } from
 import type { RoadGraph, RoadGraphHandle } from "../routing/road-graph.js";
 import { routeOnRoad } from "../routing/route-on-road.js";
 import { encodePolyline } from "../utils/encode-polyline.js";
-import { networkOf } from "../utils/network.js";
+import { HOME_NETWORK, networkOf } from "../utils/network.js";
 import { sanitizeHtml } from "../utils/sanitize-html.js";
 import type {
 	AlertDto,
 	AlertPhase,
 	AlertPublication,
+	CancellableDepartureDto,
+	CancellableDeparturesDto,
 	CourseDetailDto,
 	DepartureDayDto,
 	DepartureDto,
 	FeedClock,
 	LabelDto,
 	LineDto,
+	MissedReason,
 	MissedTripDto,
 	MissedTripsDto,
 	ModificationDetailDto,
@@ -52,6 +55,7 @@ import type {
 } from "./admin-dto.js";
 import { deduceBounds, overlappingSegments, removesStops, type SegmentBounds } from "./bounds.js";
 import { countSelectableTrips } from "./build-entities.js";
+import { csvFile, gtfsTime, localClock, localDate } from "./csv.js";
 import type { LineCartridges } from "./line-cartridges.js";
 import { collides, type ModificationIndex, type ResolvedAlert, type ResolvedModification } from "./modifications.js";
 import {
@@ -318,10 +322,12 @@ export function adminRoutes(deps: AdminDependencies): Hono {
 	 * disparaître. Il ne fournit plus que les noms d'arrêts, et l'arrêt de référence tant qu'il décrit
 	 * encore la course à l'identique.
 	 */
-	admin.get("/api/missed-trips", (c) => {
+	/** Les courses supprimées de la journée, ligne par ligne puis sens par sens (cf. `/api/missed-trips`). */
+	const missedTripLines = (): MissedTripsDto["lines"] => {
 		const gtfs = deps.gtfs.data;
 		const now = nowSeconds();
-		const days = serviceDays(gtfs, [-1, 0]);
+		// Demain compris : une course peut y être supprimée à la main d'avance.
+		const days = serviceDays(gtfs, [-1, 0, 1]);
 		/** routeId → directionId → courses. */
 		const byLine = new Map<string, Map<number, MissedTripDto[]>>();
 
@@ -387,7 +393,39 @@ export function adminRoutes(deps: AdminDependencies): Hono {
 						trips,
 					})),
 			}));
-		return c.json({ lines } satisfies MissedTripsDto);
+		return lines;
+	};
+
+	admin.get("/api/missed-trips", (c) => c.json({ lines: missedTripLines() } satisfies MissedTripsDto));
+
+	/**
+	 * Toutes les courses supprimées de la journée en CSV — quels que soient l'onglet, la ligne et la case
+	 * des courses terminées de la page. Les heures de course sont celles du GTFS (« 25:10 »), celles des
+	 * constats à l'heure locale.
+	 */
+	admin.get("/api/missed-trips/export", (c) => {
+		const rows = missedTripLines().flatMap((group) =>
+			group.directions.flatMap((direction) =>
+				direction.trips.map((trip) => [
+					group.line.line,
+					direction.headsigns.join(" / "),
+					trip.vehicle ?? "",
+					trip.tripId.split(":").at(-1) ?? trip.tripId,
+					trip.origin,
+					gtfsTime(trip.departure),
+					gtfsTime(trip.arrival),
+					trip.destination,
+					trip.reference.name,
+					gtfsTime(trip.reference.time),
+					MISSED_REASON_LABELS[trip.reason],
+					localClock(trip.detectedAt),
+					trip.restoredAt === null ? "Supprimée" : "Rétablie",
+					trip.restoredAt === null ? "" : localClock(trip.restoredAt),
+					trip.finished ? "oui" : "non",
+				]),
+			),
+		);
+		return csvFile(c, `courses-supprimees-${localDate()}.csv`, MISSED_TRIPS_CSV_HEADER, rows);
 	});
 
 	/**
@@ -436,6 +474,159 @@ export function adminRoutes(deps: AdminDependencies): Hono {
 			course: timelineCourseOf(detail.course),
 			passages: Object.fromEntries(detail.passages),
 		} satisfies CourseDetailDto);
+	});
+
+	/**
+	 * Une journée de l'historique des voitures en CSV, une course par ligne : toutes les lignes, ou la
+	 * seule `routeId`. `date` (« AAAA-MM-JJ ») vaut aujourd'hui par défaut. Les heures de course sont
+	 * celles du GTFS (« 25:10 »), celles des véhicules et des constats à l'heure locale.
+	 */
+	admin.get("/api/timeline/export", (c) => {
+		const requested = c.req.query("date");
+		if (requested !== undefined && !DATE_PATTERN.test(requested))
+			return c.json({ code: 400, message: "Date « AAAA-MM-JJ » attendue." }, 400);
+		const date = requested ?? Temporal.Now.plainDateISO(TIME_ZONE).toString();
+		const only = c.req.query("routeId") ?? null;
+		const now = nowSeconds();
+
+		const serviceDate = date.replaceAll("-", "");
+		const first = deps.history.day(serviceDate, only, now);
+		if (first === undefined) return c.json({ code: 404, message: "Journée absente de l'historique." }, 404);
+		if (only !== null && first.routeId !== only)
+			return c.json({ code: 404, message: "Ligne absente de cette journée." }, 404);
+
+		// La frise d'une ligne montre aussi les courses de ses voitures sur d'autres lignes : chacune ne
+		// s'exporte qu'avec la sienne.
+		const lines = only === null ? first.lines : first.lines.filter((line) => line.routeId === only);
+		const rows = lines.flatMap((line) => {
+			const day = line.routeId === first.routeId ? first : deps.history.day(serviceDate, line.routeId, now);
+			return (day?.courses ?? [])
+				.filter((course) => course.routeId === line.routeId)
+				.sort((a, b) => a.directionId - b.directionId || a.departure - b.departure)
+				.map((course) => {
+					const riders = course.vehicles.filter((vehicle) => vehicle.rode);
+					const { cancellation } = course;
+					return [
+						line.name,
+						String(course.directionId),
+						course.blockId === null ? "" : course.blockId.slice(course.blockId.indexOf(":") + 1),
+						course.tripId.split(":").at(-1) ?? course.tripId,
+						course.origin,
+						gtfsTime(course.departure),
+						gtfsTime(course.arrival),
+						course.destination,
+						COURSE_STATUS_LABELS[course.status],
+						riders.length > 1 ? riders.map((rider) => rider.vehicleId).join(" → ") : (course.vehicleId ?? ""),
+						course.vehicles
+							.map(
+								(vehicle) =>
+									`${vehicle.vehicleId} (${localClock(vehicle.firstSeenAt)}–${localClock(vehicle.lastSeenAt)})`,
+							)
+							.join(", "),
+						cancellation === null
+							? ""
+							: cancellation.cause === "modification"
+								? "Modification"
+								: MISSED_REASON_LABELS[cancellation.reason],
+						cancellation?.cause === "missed" ? localClock(cancellation.detectedAt) : "",
+						cancellation?.cause === "missed" && cancellation.restoredAt !== null
+							? localClock(cancellation.restoredAt)
+							: "",
+						course.realtimeSeen ? "oui" : "non",
+					];
+				});
+		});
+		const suffix = only === null ? "" : `-${only.split(":").at(-1)}`;
+		return csvFile(c, `voitures-${date}${suffix}.csv`, TIMELINE_CSV_HEADER, rows);
+	});
+
+	/**
+	 * Retire un véhicule d'une course de l'historique : une affectation fausse, que le SAE a soufflée.
+	 * Elle s'efface avec ses passages, et le véhicule n'y sera plus inscrit (cf. `dismissVehicle`).
+	 */
+	admin.delete("/api/timeline/courses/:courseId/vehicles/:vehicleId", (c) => {
+		const courseId = Number(c.req.param("courseId"));
+		const vehicleId = c.req.param("vehicleId");
+		if (!Number.isInteger(courseId)) return c.json({ code: 404, message: "Course inconnue de l'historique." }, 404);
+
+		if (!deps.history.dismissVehicle(courseId, vehicleId, nowSeconds()))
+			return c.json({ code: 404, message: `Le véhicule ${vehicleId} n'est pas inscrit sur cette course.` }, 404);
+
+		return c.json({
+			code: 200,
+			message: `Véhicule ${vehicleId} retiré de la course : il n'y sera plus inscrit.`,
+		});
+	});
+
+	/**
+	 * Les départs d'une ligne TCAR dans un sens qu'on peut supprimer à la main : partis depuis
+	 * {@link MANUAL_CANCELLATION_PAST} au plus, ou prévus d'ici {@link MANUAL_CANCELLATION_AHEAD}, toutes
+	 * journées de service confondues — après minuit, celle d'hier roule encore —, par départ théorique.
+	 */
+	admin.get("/api/missed-trips/departures", (c) => {
+		const gtfs = deps.gtfs.data;
+		const now = nowSeconds();
+		const routeId = c.req.query("routeId") ?? "";
+		const directionId = Number(c.req.query("directionId"));
+		if (networkOf(routeId) !== HOME_NETWORK || !gtfs.routeNames.has(routeId) || !Number.isInteger(directionId))
+			return c.json({ code: 400, message: "Ligne TCAR et sens attendus." }, 400);
+
+		const stopName = (stopId: string | undefined) =>
+			stopId === undefined ? "?" : (gtfs.stopNames.get(stopId) ?? stopId);
+		const departures: CancellableDepartureDto[] = [];
+		for (const { date, midnight, services } of serviceDays(gtfs, [-1, 0, 1])) {
+			for (const serviceId of services) {
+				for (const tripId of gtfs.serviceTrips.get(serviceId) ?? []) {
+					const meta = gtfs.trips.get(tripId);
+					const departure = gtfs.tripDepartures.get(tripId);
+					if (meta?.routeId !== routeId || meta.directionId !== directionId || departure === undefined) continue;
+					const departsAt = midnight + departure;
+					if (departsAt < now - MANUAL_CANCELLATION_PAST || departsAt > now + MANUAL_CANCELLATION_AHEAD) continue;
+
+					const stops = gtfs.tripStopSequences.get(tripId);
+					departures.push({
+						run: tripRun(tripId, date),
+						tripId,
+						departure,
+						departsAt,
+						origin: stopName(stops?.[0]?.stopId),
+						destination: stopName(stops?.at(-1)?.stopId),
+						vehicle: meta.blockId === "" ? null : meta.blockId.slice(meta.blockId.indexOf(":") + 1),
+						cancelled: deps.missedTrips.isCancelled(tripId, date),
+					});
+				}
+			}
+		}
+		departures.sort((a, b) => a.departsAt - b.departsAt);
+		return c.json({ now, departures } satisfies CancellableDeparturesDto);
+	});
+
+	/**
+	 * Supprime une course TCAR à la main, pour sa journée : elle est publiée supprimée quoi qu'il arrive,
+	 * jusqu'à ce qu'on la rétablisse (cf. `cancelManually`). Seuls les départs que propose la liste
+	 * ci-dessus s'acceptent. Le feed suit sans attendre la ronde.
+	 */
+	admin.post("/api/missed-trips", async (c) => {
+		const payload = await readObject(c);
+		if ("message" in payload) return c.json({ code: 400, message: payload.message }, 400);
+		if (typeof payload.run !== "string") return c.json({ code: 400, message: "Course « run » attendue." }, 400);
+
+		const gtfs = deps.gtfs.data;
+		const now = nowSeconds();
+		const { tripId, date } = splitRun(payload.run);
+		const midnight = serviceDays(gtfs, [-1, 0, 1]).find((day) => day.date === date)?.midnight;
+		const departure = gtfs.tripDepartures.get(tripId);
+		if (networkOf(tripId) !== HOME_NETWORK || midnight === undefined || departure === undefined)
+			return c.json({ code: 404, message: "Course TCAR inconnue pour cette journée." }, 404);
+		const departsAt = midnight + departure;
+		if (departsAt < now - MANUAL_CANCELLATION_PAST || departsAt > now + MANUAL_CANCELLATION_AHEAD)
+			return c.json({ code: 409, message: "Ce départ est hors de la fenêtre des suppressions manuelles." }, 409);
+
+		if (!deps.missedTrips.cancelManually({ tripId, date }, now))
+			return c.json({ code: 409, message: "Cette course est déjà supprimée à la main." }, 409);
+
+		deps.refreshTripUpdates();
+		return c.json({ code: 200, message: "Course supprimée pour la journée : elle est publiée supprimée." });
 	});
 
 	/**
@@ -1092,6 +1283,62 @@ function lineName(gtfs: StaticGtfs, routeId: string): string {
 }
 
 /** Une ligne telle que l'interface l'affiche. */
+/** Le motif d'une suppression, tel qu'il s'écrit dans les exports. */
+const MISSED_REASON_LABELS: Record<MissedReason, string> = {
+	orphan: "Sans véhicule rattaché",
+	manual: "Supprimée à la main",
+};
+
+/** L'état d'une course, tel qu'il s'écrit dans les exports — comme dans la frise. */
+const COURSE_STATUS_LABELS: Record<HistoryCourse["status"], string> = {
+	planned: "Planifiée",
+	running: "En cours",
+	done: "Réalisée",
+	cancelled: "Annulée",
+	unobserved: "Sans donnée",
+};
+
+const MISSED_TRIPS_CSV_HEADER = [
+	"Ligne",
+	"Direction",
+	"Voiture",
+	"ID course",
+	"Terminus de départ",
+	"Départ",
+	"Arrivée",
+	"Terminus d'arrivée",
+	"Arrêt de référence",
+	"Heure de référence",
+	"Motif",
+	"Constatée à",
+	"État",
+	"Rétablie à",
+	"Terminée",
+];
+
+const TIMELINE_CSV_HEADER = [
+	"Ligne",
+	"Sens",
+	"Voiture",
+	"ID course",
+	"Terminus de départ",
+	"Départ",
+	"Arrivée",
+	"Terminus d'arrivée",
+	"Statut",
+	"Véhicule",
+	"Véhicules vus",
+	"Suppression",
+	"Supprimée à",
+	"Rétablie à",
+	"Temps réel reçu",
+];
+
+/** Depuis combien de temps un départ peut être parti pour se supprimer encore à la main, en secondes. */
+const MANUAL_CANCELLATION_PAST = 2 * 3600;
+/** Dans combien de temps un départ peut être prévu pour se supprimer déjà à la main, en secondes. */
+const MANUAL_CANCELLATION_AHEAD = 6 * 3600;
+
 function lineOf(gtfs: StaticGtfs, routeId: string): LineDto {
 	const colors = gtfs.routeColors.get(routeId) ?? NEUTRAL_LINE;
 	return { routeId, line: lineName(gtfs, routeId), ...colors };

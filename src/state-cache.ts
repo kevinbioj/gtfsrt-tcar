@@ -2,11 +2,11 @@ import { readFileSync, writeFileSync } from "node:fs";
 
 import type { LineLock } from "./gtfs-rt/use-line-locks.js";
 import {
+	MISSED_TRIPS_STATE_VERSION,
 	type MissedTrip,
 	type MissedTripSchedule,
 	type RestoredMissedTripsState,
 	type ScheduledStop,
-	SERVED_VERSION,
 } from "./gtfs-rt/use-missed-trips.js";
 import type { TrackedVehicle } from "./gtfs-rt/use-movement-tracker.js";
 import type { RememberedRun } from "./gtfs-rt/use-stop-time-memory.js";
@@ -149,12 +149,16 @@ function entriesOf<T>(value: unknown, isValid: (payload: unknown) => payload is 
 
 /** Ce que le module des courses non honorées retenait, ce qui ne tient pas la route en moins. */
 function missedTripsOf(value: unknown): RestoredMissedTripsState {
-	if (!isObject(value)) return { servedVersion: SERVED_VERSION, served: [], missed: [], restored: [] };
-	// Des preuves d'une autre version ne prouvent rien (cf. `SERVED_VERSION`) : le premier relevé les refait.
-	const served = value.servedVersion === SERVED_VERSION && Array.isArray(value.served) ? value.served : [];
+	const empty = { version: MISSED_TRIPS_STATE_VERSION, attached: [], completed: [], missed: [], restored: [] };
+	if (!isObject(value)) return empty;
+	// Des rattachements d'une autre version ne disent pas la même chose (cf. `MISSED_TRIPS_STATE_VERSION`) :
+	// le premier relevé les refait. Les constats et les rétablissements, eux, valent toujours.
+	const current = value.version === MISSED_TRIPS_STATE_VERSION;
+	const completed = current && Array.isArray(value.completed) ? value.completed : [];
 	return {
-		servedVersion: SERVED_VERSION,
-		served: served.filter((run): run is string => typeof run === "string"),
+		version: MISSED_TRIPS_STATE_VERSION,
+		attached: current ? entriesOf(value.attached, (payload): payload is number => typeof payload === "number") : [],
+		completed: completed.filter((run): run is string => typeof run === "string"),
 		missed: entriesOf(value.missed, isMissedTrip),
 		restored: entriesOf(value.restored, (payload): payload is number => typeof payload === "number"),
 	};
@@ -217,7 +221,10 @@ function isMissedTrip(payload: unknown): payload is Omit<MissedTrip, "schedule">
 	if (!isObject(payload)) return false;
 	if (typeof payload.tripId !== "string" || typeof payload.date !== "string") return false;
 	if (payload.schedule !== undefined && !isMissedTripSchedule(payload.schedule)) return false;
-	return (payload.reason === "absent" || payload.reason === "ghost") && typeof payload.detectedAt === "number";
+	if (typeof payload.detectedAt !== "number") return false;
+	// `absent` et `ghost`, les motifs d'avant la fusion, se relisent `orphan`.
+	if (payload.reason === "absent" || payload.reason === "ghost") payload.reason = "orphan";
+	return payload.reason === "orphan" || payload.reason === "manual";
 }
 
 function isMissedTripSchedule(payload: unknown): payload is MissedTripSchedule {

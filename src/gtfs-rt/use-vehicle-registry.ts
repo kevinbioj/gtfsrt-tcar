@@ -39,6 +39,12 @@ export type RegisteredVehicle = {
 	 * son entrée lui survit jusqu'à {@link DEPARTURE_GRACE} après son départ.
 	 */
 	departsAt?: number;
+	/**
+	 * Quand la course que porte l'entrée lui a été attribuée, en secondes epoch : la publication qui l'a
+	 * posée, et non les suivantes qui la confirment. `undefined` sans course, et pour une entrée relue
+	 * d'avant ce champ — elle passe alors pour la plus ancienne (cf. {@link dedupe}).
+	 */
+	assignedAt?: number;
 };
 
 /**
@@ -135,6 +141,54 @@ export function useVehicleRegistry(restored: Iterable<readonly [string, Register
 			} = registered.entity;
 			registered.entity = rest;
 			registered.departsAt = undefined;
+			registered.assignedAt = undefined;
+		},
+
+		/**
+		 * Les véhicules émis qui portent une course, avec ce qu'il faut pour juger s'ils la tiennent
+		 * encore : sa journée, quand elle leur a été attribuée, et leur dernier mouvement.
+		 */
+		assignments(
+			nowSeconds: number,
+		): { vehicleId: string; tripId: string; date: string; assignedAt: number; movedAt: number }[] {
+			return [...vehicles].flatMap(([vehicleId, registered]) => {
+				const trip = registered.entity.trip;
+				if (!trip?.tripId || !trip.startDate || !isPublishable(registered, nowSeconds)) return [];
+				return [
+					{
+						vehicleId,
+						tripId: trip.tripId,
+						date: trip.startDate,
+						assignedAt: registered.assignedAt ?? 0,
+						movedAt: registered.movedAt,
+					},
+				];
+			});
+		},
+
+		/**
+		 * Garantit qu'aucune course n'est émise avec deux véhicules : le dernier à l'avoir reçue la garde,
+		 * les autres la perdent (cf. {@link release}). Les règles de `poll` empêchent qu'on l'attribue à
+		 * un second véhicule, mais pas qu'un véhicule sorti du feed y revienne avec celle qu'un autre a
+		 * reprise entre-temps : son rafraîchissement la lui laisse. Rend les véhicules qui l'ont perdue.
+		 */
+		dedupe(nowSeconds: number): { vehicleId: string; tripId: string; keptBy: string }[] {
+			const byRun = new Map<string, { vehicleId: string; tripId: string; assignedAt: number }[]>();
+			for (const assignment of this.assignments(nowSeconds)) {
+				const key = `${assignment.tripId}:${assignment.date}`;
+				byRun.set(key, [...(byRun.get(key) ?? []), assignment]);
+			}
+
+			const released: { vehicleId: string; tripId: string; keptBy: string }[] = [];
+			for (const holders of byRun.values()) {
+				if (holders.length < 2) continue;
+				const [keeper, ...others] = holders.toSorted((a, b) => b.assignedAt - a.assignedAt);
+				for (const { vehicleId, tripId } of others) {
+					this.release(vehicleId);
+					released.push({ vehicleId, tripId, keptBy: keeper?.vehicleId ?? "?" });
+				}
+			}
+			return released;
 		},
 
 		/**
@@ -149,7 +203,13 @@ export function useVehicleRegistry(restored: Iterable<readonly [string, Register
 			movedAt: number,
 			departsAt: number | undefined,
 		): void {
-			vehicles.set(vehicleId, { entity, movedAt, departsAt });
+			const previous = vehicles.get(vehicleId);
+			const sameRun =
+				!!entity.trip?.tripId &&
+				previous?.entity.trip?.tripId === entity.trip.tripId &&
+				previous.entity.trip.startDate === entity.trip.startDate;
+			const assignedAt = !entity.trip?.tripId ? undefined : sameRun ? previous?.assignedAt : movedAt;
+			vehicles.set(vehicleId, { entity, movedAt, departsAt, assignedAt });
 		},
 
 		/**

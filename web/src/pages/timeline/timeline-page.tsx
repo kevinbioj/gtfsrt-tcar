@@ -1,7 +1,7 @@
 import type { CourseStatus, CourseVehicleDto, LineDto, TimelineCourseDto, TimelineLineDto } from "@dto";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { cn } from "cn";
-import { ChartGanttIcon, ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
+import { ChartGanttIcon, ChevronLeftIcon, ChevronRightIcon, DownloadIcon } from "lucide-react";
 import { useEffect, useMemo, useRef } from "react";
 
 import { LineBadge } from "@/components/line-badge";
@@ -14,6 +14,7 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { apiUrl } from "@/lib/api";
 import { formatGtfsTime, formatSeconds, plural } from "@/lib/format";
 import { useTimeline } from "@/lib/queries";
 
@@ -81,7 +82,22 @@ export function TimelinePage() {
 			<PageHeader
 				title="Timeline voitures"
 				description="Graphe des voitures prévues sur chaque ligne avec les données sur l'exécution réelle de la course lorsque disponible."
-			/>
+			>
+				{/* Le serveur génère le fichier : toute la journée affichée, toutes lignes confondues. */}
+				{data?.midnight == null ? (
+					<Button variant="outline" size="lg" disabled>
+						<DownloadIcon data-icon="inline-start" />
+						Exporter la journée en CSV
+					</Button>
+				) : (
+					<Button variant="outline" size="lg" asChild>
+						<a href={apiUrl(`/timeline/export?date=${data.date}`)} download>
+							<DownloadIcon data-icon="inline-start" />
+							Exporter la journée en CSV
+						</a>
+					</Button>
+				)}
+			</PageHeader>
 
 			<FilterBar>
 				<span className="flex items-center gap-1.5">

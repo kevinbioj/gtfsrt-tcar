@@ -1,13 +1,26 @@
 import type { CourseDetailDto, CoursePassageDto, CourseVehicleDto } from "@dto";
 import { cn } from "cn";
+import { XIcon } from "lucide-react";
+import { useState } from "react";
 
 import { LineBadge } from "@/components/line-badge";
 import { StatusPill } from "@/components/status-pill";
+import {
+	AlertDialog,
+	AlertDialogAction,
+	AlertDialogCancel,
+	AlertDialogContent,
+	AlertDialogDescription,
+	AlertDialogFooter,
+	AlertDialogHeader,
+	AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { formatClock, formatGtfsTime } from "@/lib/format";
-import { useCourseDetail } from "@/lib/queries";
+import { useCourseDetail, useDismissCourseVehicle } from "@/lib/queries";
 
 import { lineLabel, REASONS, ridersOf, STATUSES, vehicleSummary } from "./labels";
 
@@ -85,7 +98,7 @@ function CourseDetail({ detail }: { detail: CourseDetailDto }) {
 						<dd>
 							{cancellation.cause === "modification"
 								? "Annulée par une modification."
-								: `Constatée non honorée à ${formatClock(cancellation.detectedAt).slice(0, 5)} (${REASONS[cancellation.reason]})${cancellation.restoredAt === null ? "" : `, rétablie à ${formatClock(cancellation.restoredAt).slice(0, 5)}`}${course.status === "done" || course.status === "running" ? ", puis vue rouler" : ""}.`}
+								: `${cancellation.reason === "manual" ? "Supprimée à la main" : "Constatée non honorée"} à ${formatClock(cancellation.detectedAt).slice(0, 5)}${cancellation.reason === "manual" ? "" : ` (${REASONS[cancellation.reason]})`}${cancellation.restoredAt === null ? "" : `, rétablie à ${formatClock(cancellation.restoredAt).slice(0, 5)}`}${course.status === "done" || course.status === "running" ? ", puis vue rouler" : ""}.`}
 						</dd>
 					</>
 				)}
@@ -105,6 +118,7 @@ function CourseDetail({ detail }: { detail: CourseDetailDto }) {
 					course.vehicles.map((vehicle) => (
 						<VehicleSection
 							key={vehicle.vehicleId}
+							courseId={course.courseId}
 							vehicle={vehicle}
 							replaced={!vehicle.rode && riders.length > 0}
 							passages={detail.passages[vehicle.vehicleId] ?? []}
@@ -117,23 +131,62 @@ function CourseDetail({ detail }: { detail: CourseDetailDto }) {
 	);
 }
 
-/** Un véhicule de la course : où on l'a situé la première et la dernière fois, et ses passages. */
+/**
+ * Un véhicule de la course : où on l'a situé la première et la dernière fois, et ses passages. La croix
+ * retire l'affectation, après confirmation : le véhicule n'y sera plus inscrit.
+ */
 function VehicleSection({
+	courseId,
 	vehicle,
 	replaced,
 	passages,
 	midnight,
 }: {
+	courseId: number;
 	vehicle: CourseVehicleDto;
 	/** Il n'a fait qu'attendre la course à son terminus : un autre l'a réalisée. */
 	replaced: boolean;
 	passages: CoursePassageDto[];
 	midnight: number;
 }) {
+	const dismiss = useDismissCourseVehicle();
+	const [confirming, setConfirming] = useState(false);
+
 	return (
-		<div className="flex flex-col gap-2 rounded-lg border p-3">
+		<div className="relative flex flex-col gap-2 rounded-lg border p-3">
+			<Button
+				variant="ghost"
+				size="icon-xs"
+				className="absolute top-2 right-2 text-muted-foreground"
+				aria-label={`Retirer le véhicule ${vehicle.vehicleId} de la course`}
+				disabled={dismiss.isPending}
+				onClick={() => setConfirming(true)}
+			>
+				<XIcon />
+			</Button>
+			<AlertDialog open={confirming} onOpenChange={setConfirming}>
+				<AlertDialogContent>
+					<AlertDialogHeader>
+						<AlertDialogTitle>Retirer le véhicule {vehicle.vehicleId} de la course ?</AlertDialogTitle>
+						<AlertDialogDescription>
+							Son affectation et ses passages s'effacent de l'historique, et il ne sera plus inscrit sur cette course,
+							même si le SAE continue de l'y annoncer. Le feed publié n'est pas modifié.
+						</AlertDialogDescription>
+					</AlertDialogHeader>
+					<AlertDialogFooter>
+						<AlertDialogCancel>Annuler</AlertDialogCancel>
+						<AlertDialogAction
+							variant="destructive"
+							disabled={dismiss.isPending}
+							onClick={() => dismiss.mutate({ courseId, vehicleId: vehicle.vehicleId })}
+						>
+							Retirer
+						</AlertDialogAction>
+					</AlertDialogFooter>
+				</AlertDialogContent>
+			</AlertDialog>
 			{/* Sur une ligne : le véhicule, puis où on l'a situé la première et la dernière fois (arrêt de référence). */}
-			<div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px]">
+			<div className="flex flex-wrap items-center gap-x-3 gap-y-1 pr-7 text-[13px]">
 				<span className="font-mono text-[15px] font-semibold">{vehicle.vehicleId}</span>
 				<span>
 					vu de <span className="font-mono">{formatClock(vehicle.firstSeenAt).slice(0, 5)}</span> (

@@ -2,6 +2,7 @@ import type {
 	AlertDto,
 	AlertInputDto,
 	AllStopsDto,
+	CancellableDeparturesDto,
 	CourseDetailDto,
 	DepartureDayDto,
 	LabelAssignmentDto,
@@ -41,6 +42,8 @@ export const keys = {
 	stopReferences: ["stop-references"] as const,
 	allStops: ["stops", "all"] as const,
 	missedTrips: ["missed-trips"] as const,
+	cancellableDepartures: (routeId: string, directionId: number) =>
+		["missed-trips", "departures", routeId, directionId] as const,
 	timeline: (date: string | null, routeId: string | null) => ["timeline", date ?? "", routeId ?? ""] as const,
 	course: (courseId: number) => ["timeline", "course", courseId] as const,
 };
@@ -285,6 +288,57 @@ export function useSetManual() {
 		mutationFn: ({ uid, active }: { uid: number; active: boolean }) =>
 			api<MessageDto>(`/modifications/${uid}/manual`, { method: "PUT", body: { active } }),
 		onSuccess: () => invalidate(),
+		onError: reportError,
+	});
+}
+
+/**
+ * Retire un véhicule d'une course de l'historique : son affectation et ses passages s'effacent, et il n'y
+ * sera plus inscrit. La frise et le détail de la course se relisent.
+ */
+export function useDismissCourseVehicle() {
+	const client = useQueryClient();
+	return useMutation({
+		mutationFn: ({ courseId, vehicleId }: { courseId: number; vehicleId: string }) =>
+			api<MessageDto>(`/timeline/courses/${courseId}/vehicles/${encodeURIComponent(vehicleId)}`, {
+				method: "DELETE",
+			}),
+		onSuccess: (result) => {
+			toast.success(result.message);
+			return client.invalidateQueries({ queryKey: ["timeline"] });
+		},
+		onError: reportError,
+	});
+}
+
+/**
+ * Les départs d'une ligne dans un sens qu'on peut supprimer à la main — partis depuis deux heures au plus,
+ * ou prévus dans les six heures. Rien tant que la ligne et le sens ne sont pas choisis.
+ */
+export function useCancellableDepartures(routeId: string | null, directionId: number | null) {
+	return useQuery({
+		queryKey: keys.cancellableDepartures(routeId ?? "", directionId ?? -1),
+		queryFn: () =>
+			api<CancellableDeparturesDto>(
+				`/missed-trips/departures?${new URLSearchParams({ routeId: routeId ?? "", directionId: String(directionId) })}`,
+			),
+		enabled: routeId !== null && directionId !== null,
+	});
+}
+
+/** Supprime une course à la main pour sa journée : elle est publiée supprimée jusqu'à ce qu'on la rétablisse. */
+export function useCancelTrip() {
+	const client = useQueryClient();
+	return useMutation({
+		mutationFn: (run: string) => api<MessageDto>("/missed-trips", { method: "POST", body: { run } }),
+		onSuccess: (result) => {
+			toast.success(result.message);
+			return Promise.all([
+				client.invalidateQueries({ queryKey: keys.missedTrips }),
+				client.invalidateQueries({ queryKey: keys.status }),
+				client.invalidateQueries({ queryKey: ["timeline"] }),
+			]);
+		},
 		onError: reportError,
 	});
 }
