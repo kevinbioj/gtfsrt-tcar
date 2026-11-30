@@ -1,13 +1,14 @@
 import type GtfsRealtime from "gtfs-realtime-bindings";
 import {
 	FINISHED_TRIP_RETENTION,
+	LATE_ATTACHMENT_TRIPS,
 	MISSED_TRIP_GRACE,
 	MISSED_TRIP_VEHICLE_SILENCE,
 	ORPHAN_TRIP_DELAY,
 } from "../config.js";
 import { HOME_NETWORK, networkOf } from "../utils/network.js";
 import { type ServiceDay, type ServiceRun, serviceDays, tripRun } from "./scheduled-trips.js";
-import type { StaticGtfs, TripStop } from "./use-static-gtfs.js";
+import { normalizeStopName, type StaticGtfs, type TripStop } from "./use-static-gtfs.js";
 
 /**
  * Pourquoi une course passe pour non honorée :
@@ -108,7 +109,9 @@ const VEHICLE_FEED_SILENCE = 60;
  * Une course est donc supprimée quand son départ — celui qu'annoncent les trip updates, à défaut le
  * théorique — est passé de {@link MISSED_TRIP_GRACE}, et qu'aucun véhicule n'y est rattaché depuis
  * {@link ORPHAN_TRIP_DELAY} : elle n'a pas de véhicule, ou elle a perdu le sien (`orphan`). Que le SAE
- * la publie encore ou non n'y change rien.
+ * la publie encore ou non n'y change rien. Une course que le SAE ne rattache qu'en route — le métro
+ * Boulingrin > Technopôle — se juge à partir de ce point-là plutôt que de son départ (cf.
+ * {@link attachmentDelay}).
  *
  * Le constat suit le véhicule, dans les deux sens : un véhicule qui s'y rattache le lève, et une course
  * qui le perd de nouveau redevient orpheline au même délai. Il ne se fait que pendant que la course doit
@@ -286,7 +289,8 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Rest
 						const departure = departsAt({ tripId, date });
 						const arrival = arrivesAt({ tripId, date });
 						if (departure === undefined || arrival === undefined) continue;
-						if (departure + MISSED_TRIP_GRACE > nowSeconds || arrival < nowSeconds) continue;
+						const judgedFrom = departure + attachmentDelay(gtfs, tripId);
+						if (judgedFrom + MISSED_TRIP_GRACE > nowSeconds || arrival < nowSeconds) continue;
 
 						// Orpheline : jamais de véhicule, ou plus depuis ORPHAN_TRIP_DELAY.
 						const lastAttached = attachedAt.get(run);
@@ -422,6 +426,47 @@ export function scheduleOf(gtfs: StaticGtfs, tripId: string): MissedTripSchedule
 		departure: { stopId: first.stopId, time: departure },
 		arrival: { stopId: last.stopId, time: arrival },
 	};
+}
+
+/** Les quais de chaque entrée de {@link LATE_ATTACHMENT_TRIPS}, par GTFS chargé. */
+const lateAttachmentStops = new WeakMap<
+	StaticGtfs,
+	{ routeId: string; from: Set<string>; to: Set<string>; attachedBy: Set<string> }[]
+>();
+
+/**
+ * Le temps qui sépare, à l'horaire théorique, le départ de la course de l'arrêt où le SAE lui rattache
+ * enfin son véhicule (cf. {@link LATE_ATTACHMENT_TRIPS}), en secondes ; 0 pour une course qu'il rattache
+ * dès le départ.
+ */
+export function attachmentDelay(gtfs: StaticGtfs, tripId: string): number {
+	const routeId = gtfs.trips.get(tripId)?.routeId;
+	if (routeId === undefined || !LATE_ATTACHMENT_TRIPS.some((entry) => entry.routeId === routeId)) return 0;
+
+	let entries = lateAttachmentStops.get(gtfs);
+	if (entries === undefined) {
+		const quays = (name: string) => gtfs.stopNameIndex.get(normalizeStopName(name)) ?? new Set<string>();
+		entries = LATE_ATTACHMENT_TRIPS.map(({ routeId, from, to, attachedBy }) => ({
+			routeId,
+			from: quays(from),
+			to: quays(to),
+			attachedBy: quays(attachedBy),
+		}));
+		lateAttachmentStops.set(gtfs, entries);
+	}
+
+	const stops = gtfs.tripStopSequences.get(tripId);
+	const first = stops?.[0];
+	const last = stops?.at(-1);
+	const departure = gtfs.tripDepartures.get(tripId);
+	if (stops === undefined || first === undefined || last === undefined || departure === undefined) return 0;
+
+	for (const entry of entries) {
+		if (entry.routeId !== routeId || !entry.from.has(first.stopId) || !entry.to.has(last.stopId)) continue;
+		const passage = stops.find(({ stopId }) => entry.attachedBy.has(stopId))?.arrival;
+		if (passage !== undefined && Number.isFinite(passage) && passage > departure) return passage - departure;
+	}
+	return 0;
 }
 
 /** La course et la journée de service d'une clé `tripRun` — l'identifiant de course porte lui-même des « : ». */

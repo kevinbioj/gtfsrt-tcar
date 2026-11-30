@@ -494,6 +494,29 @@ export const FINISHED_TRIP_RETENTION = Temporal.Duration.from({ hours: 1 }).tota
  * minute ou deux de retard, qu'on supprimerait puis rétablirait aussitôt.
  */
 export const MISSED_TRIP_GRACE = Temporal.Duration.from({ minutes: 5 }).total("seconds");
+
+/**
+ * Courses que le SAE ne rattache à leur véhicule que bien après leur départ : le constat de course non
+ * honorée (cf. `useMissedTrips`) part alors de leur passage à `attachedBy` plutôt que de leur départ, le
+ * délai {@link MISSED_TRIP_GRACE} courant ensuite comme ailleurs. Le décalage est celui de l'horaire
+ * théorique entre le premier arrêt et `attachedBy` ; le retard qu'annoncent les trip updates au départ
+ * s'y reporte tel quel.
+ *
+ * Le métro Boulingrin > Technopôle n'apparaît sur sa course qu'autour d'Honoré de Balzac / Voltaire /
+ * Garibaldi, un bon quart d'heure après son départ : jugé à Boulingrin, il serait supprimé à tort.
+ * Jugé à Europe, juste avant, le délai de grâce le mène au-delà de Garibaldi sans trop attendre.
+ *
+ *  - `routeId` : identifiant GTFS de la ligne ;
+ *  - `from`, `to` : noms GTFS du premier et du dernier arrêt de la course — les deux doivent
+ *    correspondre, un service partiel (au départ d'Europe) n'est pas visé ;
+ *  - `attachedBy` : nom GTFS de l'arrêt où le véhicule est rattaché au plus tard.
+ *
+ * Les noms se comparent normalisés (casse, accents, ponctuation). Un nom que le GTFS ne connaît pas ne
+ * vise aucune course.
+ */
+export const LATE_ATTACHMENT_TRIPS: { routeId: string; from: string; to: string; attachedBy: string }[] = [
+	{ routeId: "TCAR:90", from: "Boulingrin", to: "Technopôle", attachedBy: "Europe" },
+];
 /**
  * Temps sans véhicule rattaché au-delà duquel une course partie est orpheline, et supprimée (cf.
  * `useMissedTrips`) : celle qui perd le sien — le SAE le lâche le temps de quelques relevés, ou le
