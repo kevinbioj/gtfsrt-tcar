@@ -213,7 +213,10 @@ function VehicleSection({
 					<TableBody>
 						{passages.map((passage) => (
 							<TableRow key={passage.stopSequence}>
-								<TableCell className="truncate">{passage.stop}</TableCell>
+								<TableCell className="truncate">
+									<div>{passage.stop}</div>
+									<div className="font-mono text-[11px] text-subtle">{passage.stopId}</div>
+								</TableCell>
 								<TableCell className="text-right font-mono">
 									{passage.scheduled === null ? "—" : formatGtfsTime(passage.scheduled)}
 								</TableCell>

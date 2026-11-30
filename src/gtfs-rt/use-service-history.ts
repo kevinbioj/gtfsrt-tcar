@@ -211,6 +211,7 @@ export type CourseVehicle = {
 /** Le passage réel d'un véhicule à un arrêt, et l'heure théorique de l'arrêt. */
 export type CoursePassage = {
 	stopSequence: number;
+	stopId: string;
 	/** Le nom de l'arrêt — à défaut, son code. */
 	stop: string;
 	/** Secondes depuis le minuit de la journée de service ; `null` : le GTFS n'en donnait pas. */
@@ -1138,6 +1139,7 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 				const list = passages.get(passage.vehicle_id) ?? [];
 				list.push({
 					stopSequence: passage.stop_sequence,
+					stopId: passage.stop_id,
 					stop: names.get(passage.stop_id) ?? passage.stop_id,
 					scheduled: passage.scheduled,
 					passedAt: passage.passed_at,

@@ -561,6 +561,7 @@ export type TimelineCourseDto = {
  */
 export type CoursePassageDto = {
 	stopSequence: number;
+	stopId: string;
 	/** Le nom de l'arrêt — à défaut, son code. */
 	stop: string;
 	/** Secondes depuis le minuit de la journée de service ; `null` : le GTFS n'en donnait pas. */
