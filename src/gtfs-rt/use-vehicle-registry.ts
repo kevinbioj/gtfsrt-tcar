@@ -86,6 +86,15 @@ export function useVehicleRegistry(restored: Iterable<readonly [string, Register
 		},
 
 		/**
+		 * La course retenue pour ce véhicule et sa journée de service, `undefined` s'il n'en a pas (cf.
+		 * {@link trip}). Une course publiée sans journée — rattachée à aucune — n'en a pas non plus.
+		 */
+		run(vehicleId: string): { tripId: string; date: string } | undefined {
+			const trip = vehicles.get(vehicleId)?.entity.trip;
+			return trip?.tripId && trip.startDate ? { tripId: trip.tripId, date: trip.startDate } : undefined;
+		},
+
+		/**
 		 * Vrai si la course retenue pour ce véhicule est sur cette ligne et dans ce sens. Faux s'il n'a
 		 * jamais été publié, ou s'il l'a été sans course (haut-le-pied).
 		 */

@@ -8,6 +8,8 @@ import {
 	ADMIN_USERNAME,
 	ALERT_CACHE_PATH,
 	ALERTS_POLL_INTERVAL,
+	BLOCK_BINDING_MARGIN,
+	BLOCK_CHANGE_CONFIRMATION,
 	DETOURS_DB_PATH,
 	FEED_FETCH_TIMEOUT,
 	GTFS_CHECK_INTERVAL,
@@ -153,6 +155,11 @@ const movementTracker = useMovementTracker(restored?.movements);
  * la réclame encore, quand un autre la réclame à son tour (cf. `poll`).
  */
 const announcedRuns = new Map<string, string>();
+/**
+ * Véhicule → l'autre voiture (cf. `voitureOf`) sur laquelle la source l'annonce sans interruption, et
+ * depuis quand, en secondes epoch : c'est ce qui dit quand on l'y croit (cf. {@link BLOCK_CHANGE_CONFIRMATION}).
+ */
+const blockChanges = new Map<string, { voiture: string; since: number }>();
 const vehicleOccupancyStatuses = useVehicleOccupancyStatuses();
 const vehicleFleet = await useVehicleFleet(VEHICLES_URL, VEHICLES_INTERVAL);
 
@@ -528,6 +535,7 @@ async function poll() {
 	const forgotten = registry.prune(nowSeconds);
 	lineLocks.prune(nowSeconds);
 	for (const vehicleId of announcedRuns.keys()) if (!registry.has(vehicleId)) announcedRuns.delete(vehicleId);
+	for (const vehicleId of blockChanges.keys()) if (!registry.has(vehicleId)) blockChanges.delete(vehicleId);
 
 	// Journées de service auxquelles une course annoncée peut appartenir, calculées une fois pour tout
 	// le relevé : le calendrier ne change pas d'un véhicule à l'autre.
@@ -547,6 +555,7 @@ async function poll() {
 	let unlocated = 0;
 	let heldByLock = 0;
 	let heldByOther = 0;
+	let changingBlock = 0;
 
 	/** Situe le véhicule sur la course indiquée, en comptant les échecs pour la ligne de synthèse. */
 	const locateOn = (vehicleId: string, tripId: string, position: GtfsRealtime.transit_realtime.IPosition) => {
@@ -758,6 +767,48 @@ async function poll() {
 		// titulaire perd alors la course sur-le-champ, et reste publié sans course jusqu'à ce que la
 		// sienne lui soit confirmée : une course n'a jamais deux véhicules. Un titulaire dont on ignore
 		// ce qu'il réclame — publié avant un redémarrage — la garde.
+		// Un bus reste sur sa voiture. Le SAE qui lui prête la course d'une autre se trompe presque
+		// toujours, et le temps de quelques relevés : on ne l'y croit qu'au bout de
+		// {@link BLOCK_CHANGE_CONFIRMATION} d'annonces sans retour à sa voiture, et seule sa position est
+		// rafraîchie d'ici là. La voiture ne le lie que tant que sa course n'est pas finie (cf.
+		// {@link BLOCK_BINDING_MARGIN}) ; une course sans voiture ne lie rien, ni n'est liée.
+		if (run !== undefined) {
+			const current = registry.run(vehicleId);
+			const currentVoiture = current === undefined ? undefined : voitureOf(current.tripId, current.date);
+			const claimedVoiture = voitureOf(run.tripId, run.date);
+			const bound =
+				current !== undefined &&
+				currentVoiture !== undefined &&
+				claimedVoiture !== undefined &&
+				currentVoiture !== claimedVoiture &&
+				!runIsOver(current.tripId, current.date, candidateDays, nowSeconds);
+
+			if (!bound) blockChanges.delete(vehicleId);
+			else {
+				const pending = blockChanges.get(vehicleId);
+				const since = pending?.voiture === claimedVoiture ? pending.since : nowSeconds;
+				blockChanges.set(vehicleId, { voiture: claimedVoiture, since });
+
+				if (nowSeconds - since < BLOCK_CHANGE_CONFIRMATION) {
+					changingBlock += 1;
+					console.warn(
+						`\t✘ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} — voiture ${currentVoiture} → ${claimedVoiture} (course ${tripId}) annoncée depuis ${Math.round((nowSeconds - since) / 60)} min.`,
+					);
+
+					if (
+						registry.refresh(vehicleId, movedPosition, timestamp, occupancyStatus, relocate(vehicleId, movedPosition))
+					)
+						refreshed += 1;
+					continue;
+				}
+
+				blockChanges.delete(vehicleId);
+				console.log(
+					`\t⇄ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} — change de voiture : ${currentVoiture} → ${claimedVoiture}.`,
+				);
+			}
+		}
+
 		if (run !== undefined) {
 			const claimed = tripRun(run.tripId, run.date);
 			announcedRuns.set(vehicleId, claimed);
@@ -860,8 +911,29 @@ async function poll() {
 	);
 
 	console.log(
-		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyOnly.length} known only to it, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${unlocated} unlocated, ${forgotten} forgotten).`,
+		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyOnly.length} known only to it, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${changingBlock} awaiting a block change, ${unlocated} unlocated, ${forgotten} forgotten).`,
 	);
+}
+
+/**
+ * La voiture d'une course — son `block_id`, rapporté à sa journée de service : la même voiture n'est
+ * pas le même service d'un jour à l'autre. `undefined` pour une course que le GTFS ne rattache à aucune
+ * voiture, ou qu'il ne décrit pas.
+ */
+function voitureOf(tripId: string, date: string): string | undefined {
+	const blockId = staticGtfs.data.trips.get(tripId)?.blockId;
+	return blockId ? `${date}:${blockId}` : undefined;
+}
+
+/**
+ * Vrai si la course est derrière le véhicule : son arrivée théorique, posée sur sa journée de service,
+ * est passée de plus de {@link BLOCK_BINDING_MARGIN}. Une course dont on ignore l'arrivée, ou la
+ * journée, l'est aussi : elle ne lie plus rien.
+ */
+function runIsOver(tripId: string, date: string, days: readonly ServiceDay[], nowSeconds: number): boolean {
+	const midnight = days.find((day) => day.date === date)?.midnight;
+	const arrival = staticGtfs.data.tripArrivals.get(tripId);
+	return midnight === undefined || arrival === undefined || nowSeconds > midnight + arrival + BLOCK_BINDING_MARGIN;
 }
 
 /**

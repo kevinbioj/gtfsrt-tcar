@@ -267,6 +267,25 @@ export const SERVICE_RUN_MARGIN = Temporal.Duration.from({ hours: 2 }).total("se
 export const VEHICLE_MEMORY_DURATION = Temporal.Duration.from({ minutes: 90 }).total("seconds");
 
 /**
+ * Durée pendant laquelle la source doit annoncer un véhicule sans interruption sur une autre voiture
+ * (`block_id`) que celle de sa course, avant qu'on l'y croie (cf. `poll`). Un bus reste normalement
+ * sur sa voiture, et quand le SAE lui prête la course d'une autre, c'est presque toujours une erreur
+ * fugace : mesuré le 2026-11-30, des 303 écarts au terme desquels le véhicule revenait sur sa voiture,
+ * 293 avaient duré moins de cinq minutes. Un vrai changement de voiture, plus rare, ne se publie
+ * qu'avec ce délai.
+ */
+export const BLOCK_CHANGE_CONFIRMATION = Temporal.Duration.from({ minutes: 5 }).total("seconds");
+
+/**
+ * Temps après l'arrivée théorique de sa course pendant lequel un véhicule reste lié à sa voiture (cf.
+ * {@link BLOCK_CHANGE_CONFIRMATION}). Une course en retard n'est pas finie à l'heure : la marge couvre
+ * le retard. Au-delà, sa course est derrière lui, et la suivante peut être sur une autre voiture sans
+ * attendre — un bus qui reprend du service après sa pause, encore au registre (cf.
+ * {@link VEHICLE_MEMORY_DURATION}).
+ */
+export const BLOCK_BINDING_MARGIN = Temporal.Duration.from({ minutes: 30 }).total("seconds");
+
+/**
  * Âge au-delà duquel un relevé de vérification — flux Astuce comme instantané SAE — ne confirme plus
  * rien. Une source muette et une source périmée reviennent au même : elles ne valident pas.
  */
