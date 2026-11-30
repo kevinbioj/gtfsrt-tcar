@@ -89,7 +89,7 @@ import {
 	useServiceAlerts,
 } from "./gtfs-rt/use-service-alerts.js";
 import { useServiceHistory, type VehicleObservation } from "./gtfs-rt/use-service-history.js";
-import { canonicalStopId, startTimeOf, useStaticGtfs } from "./gtfs-rt/use-static-gtfs.js";
+import { canonicalStopId, sourceStopId, startTimeOf, type TripStop, useStaticGtfs } from "./gtfs-rt/use-static-gtfs.js";
 import { type RememberedStopTime, useStopTimeMemory } from "./gtfs-rt/use-stop-time-memory.js";
 import { useVehicleFleet } from "./gtfs-rt/use-vehicle-fleet.js";
 import { useVehicleLocator, type VehicleLocation } from "./gtfs-rt/use-vehicle-locator.js";
@@ -207,14 +207,14 @@ const lineCartridges = useLineCartridges(LINE_CARTRIDGES_URL, LINE_CARTRIDGES_IN
 // dont dépend le quai d'un arrêt éclaté.
 const relayedNetworks = useRelayedNetworks(
 	RELAYED_NETWORKS,
-	(stopId, trip) => {
+	(stopId, trip, stopSequence) => {
 		const meta = trip?.tripId ? staticGtfs.data.trips.get(trip.tripId) : undefined;
-		return canonicalStopId(
-			staticGtfs.data,
-			stopId,
-			meta?.routeId ?? trip?.routeId ?? undefined,
-			meta?.directionId ?? trip?.directionId ?? undefined,
-		);
+		return canonicalStopId(staticGtfs.data, stopId, {
+			routeId: meta?.routeId ?? trip?.routeId ?? undefined,
+			directionId: meta?.directionId ?? trip?.directionId ?? undefined,
+			tripId: trip?.tripId ?? undefined,
+			stopSequence: stopSequence ?? undefined,
+		});
 	},
 	(tripId) => startTimeOf(staticGtfs.data, tripId),
 );
@@ -894,7 +894,14 @@ async function poll() {
 				vehicle: { id: `TCAR:${vehicleId}` },
 				position: movedPosition,
 				currentStopSequence: location?.currentStopSequence,
-				stopId: location ? canonicalStopId(staticGtfs.data, location.stopId, routeId, directionId) : undefined,
+				stopId: location
+					? canonicalStopId(staticGtfs.data, location.stopId, {
+							routeId,
+							directionId,
+							tripId,
+							stopSequence: location.currentStopSequence,
+						})
+					: undefined,
 				currentStatus: location?.currentStatus,
 				timestamp,
 				occupancyStatus,
@@ -1334,7 +1341,7 @@ async function pollTripUpdates() {
 					discardedLegacyTrips += 1;
 					continue;
 				}
-				if (run.tripId !== tripId) rebaseStops(entity.tripUpdate, run.tripId);
+				if (tripId && run.tripId !== tripId) rebaseStops(entity.tripUpdate, tripId, run.tripId);
 				legacyRuns.add(tripRun(run.tripId, run.date));
 				legacyTrips += 1;
 			}
@@ -1370,16 +1377,17 @@ async function pollTripUpdates() {
 			entity.tripUpdate.stopTimeUpdate?.forEach((stopTimeUpdate) => {
 				stopTimeUpdate.scheduleRelationship =
 					GtfsRealtime.transit_realtime.TripUpdate.StopTimeUpdate.ScheduleRelationship.SCHEDULED;
-				// Un arrêt fusionné dans un autre, ou éclaté en un quai par ligne et par sens, n'existe plus dans
-				// le GTFS : sous son ancien identifiant, il ne se rapprocherait d'aucun quai de l'horaire
-				// théorique — ni les suppressions d'arrêt ni le consommateur du feed ne sauraient le situer.
+				// Un arrêt fusionné dans un autre, éclaté en un quai par ligne et par sens, ou remplacé course par
+				// course par le quai où elle part vraiment, n'est plus celui que le GTFS donne à la course : sous
+				// son ancien identifiant, il ne se rapprocherait d'aucun quai de l'horaire théorique — ni les
+				// suppressions d'arrêt ni le consommateur du feed ne sauraient le situer.
 				if (stopTimeUpdate.stopId)
-					stopTimeUpdate.stopId = canonicalStopId(
-						staticGtfs.data,
-						stopTimeUpdate.stopId,
-						tripMeta?.routeId ?? tripRouteId,
-						entity.tripUpdate.trip?.directionId ?? undefined,
-					);
+					stopTimeUpdate.stopId = canonicalStopId(staticGtfs.data, stopTimeUpdate.stopId, {
+						routeId: tripMeta?.routeId ?? tripRouteId,
+						directionId: entity.tripUpdate.trip?.directionId ?? undefined,
+						tripId: resolvedTripId ?? undefined,
+						stopSequence: stopTimeUpdate.stopSequence ?? undefined,
+					});
 			});
 
 			const realtime =
@@ -1745,17 +1753,26 @@ async function fetchFeed(url: string, label: string): Promise<GtfsRealtime.trans
  * mais ne dessert pas forcément les mêmes entre les deux, ni au même rang. Un arrêt qu'elle ne
  * dessert pas est écarté. Les quais se cherchent dans l'ordre, pour qu'une ligne qui repasse par le
  * même ne le confonde pas avec son second passage.
+ *
+ * Deux quais que le GTFS attribue course par course à la place d'un même arrêt (cf.
+ * `StaticGtfs.platformStops`) se valent : l'arrêt prend alors le quai de la course retenue.
  */
-function rebaseStops(tripUpdate: GtfsRealtime.transit_realtime.ITripUpdate, tripId: string) {
-	const schedule = staticGtfs.data.tripStopSequences.get(tripId) ?? [];
+function rebaseStops(tripUpdate: GtfsRealtime.transit_realtime.ITripUpdate, fromTripId: string, tripId: string) {
+	const gtfs = staticGtfs.data;
+	const schedule = gtfs.tripStopSequences.get(tripId) ?? [];
 	let from = 0;
 
 	tripUpdate.stopTimeUpdate = (tripUpdate.stopTimeUpdate ?? []).flatMap((stopTimeUpdate) => {
-		const index = schedule.findIndex(({ stopId }, i) => i >= from && stopId === stopTimeUpdate.stopId);
+		if (!stopTimeUpdate.stopId) return [];
+		const cited = sourceStopId(gtfs, stopTimeUpdate.stopId, fromTripId, stopTimeUpdate.stopSequence);
+		const index = schedule.findIndex(
+			({ stopId, stopSequence }, i) => i >= from && sourceStopId(gtfs, stopId, tripId, stopSequence) === cited,
+		);
 		if (index === -1) return [];
 
 		from = index + 1;
-		return [{ ...stopTimeUpdate, stopSequence: schedule[index]?.stopSequence }];
+		const stop = schedule[index] as TripStop;
+		return [{ ...stopTimeUpdate, stopSequence: stop.stopSequence, stopId: stop.stopId }];
 	});
 }
 

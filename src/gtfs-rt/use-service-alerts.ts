@@ -1573,7 +1573,8 @@ export function imageMediaType(url: string): string | undefined {
 /**
  * L'alerte, ses arrêts fusionnés ou éclatés remplacés par ceux que le GTFS connaît encore (cf.
  * `canonicalStopIds`). Un arrêt éclaté l'est en tous ses quais, sans égard à la ligne ni au sens :
- * l'info trafic parle de l'arrêt, pas d'un quai qu'une ligne y dessert.
+ * l'info trafic parle de l'arrêt, pas d'un quai qu'une ligne y dessert. Pour la même raison, un arrêt
+ * que certaines courses desservent à un autre quai s'étend à ces quais-là.
  */
 function withCanonicalStops(
 	alert: GtfsRealtime.transit_realtime.IAlert,
@@ -1581,7 +1582,11 @@ function withCanonicalStops(
 ): GtfsRealtime.transit_realtime.IAlert {
 	if (
 		!alert.informedEntity?.some(
-			(informed) => informed.stopId && (gtfs.mergedStops.has(informed.stopId) || gtfs.splitStops.has(informed.stopId)),
+			(informed) =>
+				informed.stopId &&
+				(gtfs.mergedStops.has(informed.stopId) ||
+					gtfs.splitStops.has(informed.stopId) ||
+					gtfs.platformTargets.has(informed.stopId)),
 		)
 	) {
 		return alert;

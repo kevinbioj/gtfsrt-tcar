@@ -199,10 +199,29 @@ export type StaticGtfs = {
 	 * seules, qu'on cherche celle qui circule (cf. `resolveServiceRun`).
 	 */
 	splitTrips: Map<string, string[]>;
+	/**
+	 * tripId → quais qui remplacent, sur cette course, l'arrêt que la source cite (`platform_stops.txt`).
+	 * Le GTFS de tout Astuce attribue à chaque course le quai où elle part ou arrive vraiment — le métro
+	 * à Boulingrin, sur A, C ou D — là où la source n'en connaît qu'un, qu'elle continue de citer (cf.
+	 * {@link canonicalStopId}). L'arrêt d'origine reste au GTFS : d'autres courses le desservent encore.
+	 */
+	platformStops: Map<string, PlatformStop[]>;
+	/** stopId cité par la source → quais qui le remplacent sur l'une ou l'autre course (cf. {@link platformStops}). */
+	platformTargets: Map<string, Set<string>>;
 };
 
 /** Le quai qui remplace un arrêt éclaté, pour une ligne et un sens donnés. */
 export type SplitStop = { routeId: string; directionId: number; stopId: string };
+
+/** Le quai qu'une course dessert, à ce rang, à la place de l'arrêt que la source cite. */
+export type PlatformStop = { stopSequence: number; sourceStopId: string; stopId: string };
+
+/**
+ * Ce que l'on sait de la course qui cite un arrêt : sa ligne et son sens départagent les quais d'un
+ * arrêt éclaté, la course et le rang celui d'un arrêt attribué par course (cf.
+ * {@link StaticGtfs.platformStops}).
+ */
+export type StopContext = { routeId?: string; directionId?: number; tripId?: string; stopSequence?: number };
 
 /** Les couleurs d'une ligne, en « #RRGGBB ». */
 export type RouteColors = { color: string; textColor: string };
@@ -244,27 +263,62 @@ export async function useStaticGtfs(url: string, checkInterval: number, onReload
 }
 
 /**
- * L'arrêt qu'un `stopId` du temps réel désigne dans le GTFS : le quai qui le remplace sur cette ligne
- * et dans ce sens s'il a été éclaté (cf. {@link StaticGtfs.splitStops}), celui dans lequel il a été
- * fusionné (cf. {@link StaticGtfs.mergedStops}), ou lui-même. Sans ligne ni sens, un arrêt éclaté
- * reste tel quel : rien ne dit lequel de ses quais est le bon.
+ * L'arrêt qu'un `stopId` du temps réel désigne dans le GTFS : le quai que cette course dessert à sa
+ * place (cf. {@link StaticGtfs.platformStops}), celui qui le remplace sur cette ligne et dans ce sens
+ * s'il a été éclaté (cf. {@link StaticGtfs.splitStops}), celui dans lequel il a été fusionné (cf.
+ * {@link StaticGtfs.mergedStops}), ou lui-même. Sans ligne ni sens, un arrêt éclaté reste tel quel :
+ * rien ne dit lequel de ses quais est le bon. De même sans course, pour un arrêt attribué par course.
  */
-export function canonicalStopId(gtfs: StaticGtfs, stopId: string, routeId?: string, directionId?: number): string {
+export function canonicalStopId(gtfs: StaticGtfs, stopId: string, context: StopContext = {}): string {
+	const { routeId, directionId } = context;
+	const platform = platformStopOf(gtfs, stopId, context);
 	const split = gtfs.splitStops
-		.get(stopId)
+		.get(platform)
 		?.find((candidate) => candidate.routeId === routeId && candidate.directionId === directionId);
-	const target = split?.stopId ?? stopId;
+	const target = split?.stopId ?? platform;
 	return gtfs.mergedStops.get(target) ?? target;
 }
 
 /**
- * Tous les arrêts du GTFS qu'un `stopId` peut désigner, quelles que soient la ligne et le sens : les
- * quais qui le remplacent s'il a été éclaté, sinon le seul que donne {@link canonicalStopId}.
+ * Le quai que la course dessert à la place de l'arrêt cité, ou l'arrêt lui-même. Le rang, quand il est
+ * connu, désigne le passage ; sans lui, l'arrêt n'est remplacé que s'il ne l'est qu'une fois sur la
+ * course — une course qui y passerait deux fois sur deux quais ne dirait pas lequel est cité.
+ */
+function platformStopOf(gtfs: StaticGtfs, stopId: string, { tripId, stopSequence }: StopContext): string {
+	if (tripId === undefined || !gtfs.platformTargets.has(stopId)) return stopId;
+
+	const candidates = (gtfs.platformStops.get(tripId) ?? []).filter(
+		(candidate) =>
+			candidate.sourceStopId === stopId && (stopSequence === undefined || candidate.stopSequence === stopSequence),
+	);
+	return candidates.length === 1 ? (candidates[0] as PlatformStop).stopId : stopId;
+}
+
+/**
+ * L'arrêt que la source cite là où la course dessert ce quai à ce rang (cf.
+ * {@link StaticGtfs.platformStops}), ou le quai lui-même : ce qu'ont en commun deux exemplaires d'une
+ * course que le GTFS fait partir de quais différents.
+ */
+export function sourceStopId(gtfs: StaticGtfs, stopId: string, tripId: string, stopSequence?: number | null): string {
+	return (
+		gtfs.platformStops
+			.get(tripId)
+			?.find((candidate) => candidate.stopSequence === stopSequence && candidate.stopId === stopId)?.sourceStopId ??
+		stopId
+	);
+}
+
+/**
+ * Tous les arrêts du GTFS qu'un `stopId` peut désigner, quelles que soient la ligne, le sens et la
+ * course : les quais qui le remplacent s'il a été éclaté, sinon le seul que donne
+ * {@link canonicalStopId} — auquel s'ajoutent les quais que certaines courses desservent à sa place.
  */
 export function canonicalStopIds(gtfs: StaticGtfs, stopId: string): string[] {
 	const splits = gtfs.splitStops.get(stopId);
-	if (splits === undefined) return [canonicalStopId(gtfs, stopId)];
-	return [...new Set(splits.map((split) => canonicalStopId(gtfs, split.stopId)))];
+	const own =
+		splits === undefined ? [canonicalStopId(gtfs, stopId)] : splits.map((split) => canonicalStopId(gtfs, split.stopId));
+	const platforms = [...(gtfs.platformTargets.get(stopId) ?? [])].map((platform) => canonicalStopId(gtfs, platform));
+	return [...new Set([...own, ...platforms])];
 }
 
 /** Normalise un nom d'arrêt : minuscules, sans accents, alphanumérique compacté. */
@@ -483,6 +537,8 @@ async function loadGtfs(url: string): Promise<{ data: StaticGtfs; signature: str
 		mergedStops: new Map(),
 		splitStops: new Map(),
 		splitTrips: new Map(),
+		platformStops: new Map(),
+		platformTargets: new Map(),
 	};
 
 	try {
@@ -506,7 +562,8 @@ async function loadGtfs(url: string): Promise<{ data: StaticGtfs; signature: str
 				file.name === "areas.txt" ||
 				file.name === "merged_stops.txt" ||
 				file.name === "split_stops.txt" ||
-				file.name === "split_trips.txt",
+				file.name === "split_trips.txt" ||
+				file.name === "platform_stops.txt",
 		});
 
 		if (!files["stops.txt"] || !files["trips.txt"]) {
@@ -534,6 +591,9 @@ async function loadGtfs(url: string): Promise<{ data: StaticGtfs; signature: str
 			: new Map();
 		const splitStops = files["split_stops.txt"] ? buildSplitStops(decoder.decode(files["split_stops.txt"])) : new Map();
 		const splitTrips = files["split_trips.txt"] ? buildSplitTrips(decoder.decode(files["split_trips.txt"])) : new Map();
+		const { platformStops, platformTargets } = files["platform_stops.txt"]
+			? buildPlatformStops(decoder.decode(files["platform_stops.txt"]))
+			: { platformStops: new Map(), platformTargets: new Map() };
 		const calendars = files["calendar.txt"] ? buildCalendar(decoder.decode(files["calendar.txt"])) : new Map();
 		const calendarExceptions = files["calendar_dates.txt"]
 			? buildCalendarDates(decoder.decode(files["calendar_dates.txt"]))
@@ -575,7 +635,7 @@ async function loadGtfs(url: string): Promise<{ data: StaticGtfs; signature: str
 		}
 
 		console.log(
-			`✓ Loaded ${stopNameIndex.size} stop names, ${routeDirections.size} routes, ${itineraries} route itineraries, ${tripStopSequences.size} trip schedules, ${shapes.size} shapes, ${serviceTrips.size} services, ${courseVersions.size} courses, ${mergedStops.size} merged stops, ${splitStops.size} split stops, ${splitTrips.size} split trips from GTFS.`,
+			`✓ Loaded ${stopNameIndex.size} stop names, ${routeDirections.size} routes, ${itineraries} route itineraries, ${tripStopSequences.size} trip schedules, ${shapes.size} shapes, ${serviceTrips.size} services, ${courseVersions.size} courses, ${mergedStops.size} merged stops, ${splitStops.size} split stops, ${splitTrips.size} split trips, ${platformStops.size} trips with platform stops from GTFS.`,
 		);
 		return {
 			data: {
@@ -606,6 +666,8 @@ async function loadGtfs(url: string): Promise<{ data: StaticGtfs; signature: str
 				mergedStops,
 				splitStops,
 				splitTrips,
+				platformStops,
+				platformTargets,
 			},
 			signature,
 		};
@@ -851,6 +913,46 @@ function buildSplitTrips(csv: string): Map<string, string[]> {
 	}
 
 	return split;
+}
+
+/**
+ * Les quais attribués course par course : pour chaque course, ceux qu'elle dessert à la place de
+ * l'arrêt que la source cite, avec leur rang ; et pour chaque arrêt cité, l'ensemble des quais qui le
+ * remplacent sur l'une ou l'autre course.
+ */
+function buildPlatformStops(csv: string): {
+	platformStops: Map<string, PlatformStop[]>;
+	platformTargets: Map<string, Set<string>>;
+} {
+	const platformStops = new Map<string, PlatformStop[]>();
+	const platformTargets = new Map<string, Set<string>>();
+	const rows = parseCsv(csv);
+	const header = rows.next().value;
+	if (!header) return { platformStops, platformTargets };
+
+	const tripCol = header.indexOf("trip_id");
+	const seqCol = header.indexOf("stop_sequence");
+	const sourceCol = header.indexOf("source_stop_id");
+	const destCol = header.indexOf("dest_stop_id");
+	if (tripCol === -1 || seqCol === -1 || sourceCol === -1 || destCol === -1) return { platformStops, platformTargets };
+
+	for (const row of rows) {
+		const tripId = row[tripCol];
+		const stopSequence = Number.parseInt(row[seqCol] ?? "", 10);
+		const sourceStopId = row[sourceCol];
+		const stopId = row[destCol];
+		if (!tripId || !sourceStopId || !stopId || sourceStopId === stopId || Number.isNaN(stopSequence)) continue;
+
+		const entries = platformStops.get(tripId);
+		if (entries === undefined) platformStops.set(tripId, [{ stopSequence, sourceStopId, stopId }]);
+		else entries.push({ stopSequence, sourceStopId, stopId });
+
+		const targets = platformTargets.get(sourceStopId);
+		if (targets === undefined) platformTargets.set(sourceStopId, new Set([stopId]));
+		else targets.add(stopId);
+	}
+
+	return { platformStops, platformTargets };
 }
 
 /** Les arrêts éclatés et, pour chacun, le quai qui le remplace sur chaque ligne et dans chaque sens. */

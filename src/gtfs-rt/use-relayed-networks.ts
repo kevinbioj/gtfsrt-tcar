@@ -29,7 +29,11 @@ export function useRelayedNetworks(
 	 * Le quai du GTFS qu'un `stopId` de la source désigne pour la course du véhicule, les arrêts
 	 * fusionnés ou éclatés y étant remplacés.
 	 */
-	canonicalStopId: (stopId: string, trip: GtfsRealtime.transit_realtime.ITripDescriptor | null | undefined) => string,
+	canonicalStopId: (
+		stopId: string,
+		trip: GtfsRealtime.transit_realtime.ITripDescriptor | null | undefined,
+		stopSequence?: number | null,
+	) => string,
 	/** Le `start_time` théorique d'une course du GTFS, pour les positions (cf. `startTimeOf`). */
 	startTimeOf: (tripId: string) => string | undefined,
 ) {
@@ -163,7 +167,11 @@ function relayTripUpdates(network: RelayedNetwork, feed: GtfsRealtime.transit_re
 function relayVehiclePositions(
 	network: RelayedNetwork,
 	feed: GtfsRealtime.transit_realtime.FeedMessage,
-	canonicalStopId: (stopId: string, trip: GtfsRealtime.transit_realtime.ITripDescriptor | null | undefined) => string,
+	canonicalStopId: (
+		stopId: string,
+		trip: GtfsRealtime.transit_realtime.ITripDescriptor | null | undefined,
+		stopSequence?: number | null,
+	) => string,
 	startTimeOf: (tripId: string) => string | undefined,
 ) {
 	const { provider } = network;
@@ -178,7 +186,8 @@ function relayVehiclePositions(
 			prefixTrip(provider, vehicle.trip);
 			if (vehicle.trip.tripId) vehicle.trip.startTime = startTimeOf(vehicle.trip.tripId) ?? vehicle.trip.startTime;
 		}
-		if (vehicle.stopId) vehicle.stopId = canonicalStopId(withPrefix(provider, vehicle.stopId), vehicle.trip);
+		if (vehicle.stopId)
+			vehicle.stopId = canonicalStopId(withPrefix(provider, vehicle.stopId), vehicle.trip, vehicle.currentStopSequence);
 		vehicle.vehicle = { id: `${provider}:${number}` };
 
 		relayed.set(`VM:${provider}:${number}`, vehicle);
