@@ -240,6 +240,23 @@ export const VEHICLE_MEMORY_DURATION = Temporal.Duration.from({ minutes: 90 }).t
 export const BLOCK_CHANGE_CONFIRMATION = Temporal.Duration.from({ minutes: 5 }).total("seconds");
 
 /**
+ * Rayon du premier arrêt de la course annoncée, en kilomètres, qui dit si un véhicule est à son
+ * terminus de départ. Un changement de voiture que la source annonce au véhicule tant qu'il y est, et
+ * qu'elle lui maintient sans interruption jusqu'à ce qu'il en sorte, se croit dès sa sortie, sans
+ * attendre {@link BLOCK_CHANGE_CONFIRMATION}. L'annonce faite à quai ne suffit pas : le SAE peut
+ * encore se raviser tant que le bus patiente, seul le départ physique tranche.
+ *
+ * Au terminus de départ, c'est la régulation qui parle : deux bus s'y retrouvent, l'un en retard, et
+ * celui qui est prêt part sur le départ le plus ancien. Le SAE l'annonce juste, au départ même — le
+ * 2026-11-30 à Mont aux Malades, le 6523 (9104) est parti sur la course de 19:03 de la 9109, le 5308
+ * (9109) en retard sur celle de 19:15 de la 9104 ; la 9109 finissait là, et c'est le 6523 qui est
+ * rentré au dépôt. Attendre la confirmation les publiait croisés treize minutes durant.
+ *
+ * En route, entre deux bus collés, le SAE se trompe au contraire, et la confirmation reste de mise.
+ */
+export const ORIGIN_RADIUS = 0.1;
+
+/**
  * Temps après son arrivée au-delà duquel une course est derrière le véhicule qui l'a assurée (cf.
  * `runIsOver`). L'arrivée est la plus tardive de la théorique et de celle qu'annoncent les trip updates :
  * une course en retard n'est pas finie à l'heure.

@@ -21,6 +21,7 @@ import {
 	LINE_CARTRIDGES_URL,
 	MISSED_TRIP_FEED_STALENESS,
 	OFF_ROUTE_LIMIT,
+	ORIGIN_RADIUS,
 	PORT,
 	PREFERRED_POSITION_STALENESS,
 	REALTIME_LINES,
@@ -98,6 +99,7 @@ import { useVerificationFeed, type VerifiedVehicle } from "./gtfs-rt/use-verific
 import { isDepotDestination, verifyVehicle } from "./gtfs-rt/verify-vehicle.js";
 import { useRoadGraph } from "./routing/road-graph.js";
 import { loadState, saveState } from "./state-cache.js";
+import { haversine } from "./utils/geometry.js";
 import { entityNetwork, HOME_NETWORK, networkOf } from "./utils/network.js";
 import { useVehicleOccupancyStatuses } from "./utils/use-vehicle-occupancy-status.js";
 
@@ -155,10 +157,11 @@ const movementTracker = useMovementTracker(restored?.movements);
  */
 const announcedRuns = new Map<string, string>();
 /**
- * Véhicule → l'autre voiture (cf. `voitureOf`) sur laquelle la source l'annonce sans interruption, et
- * depuis quand, en secondes epoch : c'est ce qui dit quand on l'y croit (cf. {@link BLOCK_CHANGE_CONFIRMATION}).
+ * Véhicule → l'autre voiture (cf. `voitureOf`) sur laquelle la source l'annonce sans interruption,
+ * depuis quand, en secondes epoch, et si elle l'y a annoncé à quai au premier arrêt de la course :
+ * c'est ce qui dit quand on l'y croit (cf. {@link BLOCK_CHANGE_CONFIRMATION}, {@link ORIGIN_RADIUS}).
  */
-const blockChanges = new Map<string, { voiture: string; since: number }>();
+const blockChanges = new Map<string, { voiture: string; since: number; seenAtOrigin: boolean }>();
 const vehicleOccupancyStatuses = useVehicleOccupancyStatuses();
 const vehicleFleet = await useVehicleFleet(VEHICLES_URL, VEHICLES_INTERVAL);
 
@@ -761,7 +764,10 @@ async function poll() {
 		// Un bus reste sur sa voiture. Le SAE qui lui prête la course d'une autre se trompe presque
 		// toujours, et le temps de quelques relevés : on ne l'y croit qu'au bout de
 		// {@link BLOCK_CHANGE_CONFIRMATION} d'annonces sans retour à sa voiture, et seule sa position est
-		// rafraîchie d'ici là. La voiture ne le lie que tant que sa course n'est pas finie (cf.
+		// rafraîchie d'ici là — sauf si le bus a quitté le premier arrêt de la course annoncée en la
+		// réclamant depuis qu'il y était à quai : la régulation a permuté pour de bon les bus qui s'y
+		// retrouvaient (cf. {@link ORIGIN_RADIUS}). La voiture ne le lie que
+		// tant que sa course n'est pas finie (cf.
 		// {@link RUN_OVER_MARGIN}) ; une course sans voiture ne lie rien, ni n'est liée.
 		//
 		// Deux annonces sont écartées d'emblée, seule la position étant rafraîchie :
@@ -797,14 +803,24 @@ async function poll() {
 
 			if (!bound) blockChanges.delete(vehicleId);
 			else {
-				const pending = blockChanges.get(vehicleId);
-				const since = pending?.voiture === claimedVoiture ? pending.since : nowSeconds;
-				blockChanges.set(vehicleId, { voiture: claimedVoiture, since });
+				const previous = blockChanges.get(vehicleId);
+				const pending = previous?.voiture === claimedVoiture ? previous : undefined;
+				const since = pending?.since ?? nowSeconds;
 
-				if (nowSeconds - since < BLOCK_CHANGE_CONFIRMATION) {
+				// Annoncée au premier arrêt de la course, puis tenue au départ : c'est la régulation qui a
+				// permuté les deux bus, on la croit sans attendre (cf. {@link ORIGIN_RADIUS}). L'annonce
+				// faite à quai ne suffit pas — le SAE peut encore se raviser tant que le bus patiente —,
+				// seul compte qu'il soit physiquement parti avec. Pour la même raison, la confirmation
+				// au long cours n'aboutit jamais à quai : un bus qui patiente n'a encore rien prouvé.
+				const atOrigin = isAtOrigin(run.tripId, movedPosition);
+				const seenAtOrigin = (pending?.seenAtOrigin ?? false) || atOrigin;
+				const departed = seenAtOrigin && !atOrigin;
+				blockChanges.set(vehicleId, { voiture: claimedVoiture, since, seenAtOrigin });
+
+				if (atOrigin || (!departed && nowSeconds - since < BLOCK_CHANGE_CONFIRMATION)) {
 					changingBlock += 1;
 					console.warn(
-						`\t✘ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} — voiture ${currentVoiture} → ${claimedVoiture} (course ${tripId}) annoncée depuis ${Math.round((nowSeconds - since) / 60)} min.`,
+						`\t✘ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} — voiture ${currentVoiture} → ${claimedVoiture} (course ${tripId}) annoncée depuis ${Math.round((nowSeconds - since) / 60)} min${atOrigin ? ", à quai au terminus" : ""}.`,
 					);
 
 					if (
@@ -816,7 +832,7 @@ async function poll() {
 
 				blockChanges.delete(vehicleId);
 				console.log(
-					`\t⇄ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} — change de voiture : ${currentVoiture} → ${claimedVoiture}.`,
+					`\t⇄ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} — change de voiture${departed ? " au départ du terminus" : ""} : ${currentVoiture} → ${claimedVoiture}.`,
 				);
 			}
 		}
@@ -977,6 +993,17 @@ async function poll() {
 function voitureOf(tripId: string, date: string): string | undefined {
 	const blockId = staticGtfs.data.trips.get(tripId)?.blockId;
 	return blockId ? `${date}:${blockId}` : undefined;
+}
+
+/**
+ * Vrai si la position est au premier arrêt de la course, à {@link ORIGIN_RADIUS} près : le véhicule
+ * l'attend à son terminus, ou en part. Faux pour une course dont on ignore le premier arrêt ou ses
+ * coordonnées.
+ */
+function isAtOrigin(tripId: string, position: GtfsRealtime.transit_realtime.IPosition): boolean {
+	const origin = staticGtfs.data.tripStopSequences.get(tripId)?.[0]?.stopId;
+	const coordinates = origin === undefined ? undefined : staticGtfs.data.stopCoordinates.get(origin);
+	return coordinates !== undefined && haversine(position, coordinates) <= ORIGIN_RADIUS;
 }
 
 /**
