@@ -638,7 +638,7 @@ export function AlertDetail({ alert, modifications }: { alert: AlertDto; modific
 						<ModificationPicker
 							modifications={modifications.filter((entry) => !form.modifications.includes(entry.uid))}
 							lines={lineIds}
-							onPick={(uid) => patch({ modifications: [...form.modifications, uid] })}
+							onPick={(uids) => patch({ modifications: [...form.modifications, ...uids] })}
 						/>
 					</>
 				}

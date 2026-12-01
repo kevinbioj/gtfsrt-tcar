@@ -200,8 +200,8 @@ export function adminRoutes(deps: AdminDependencies): Hono {
 		const gtfs = deps.gtfs.data;
 		const now = Temporal.Now.instant();
 		const modifications = [...deps.modificationIndex.modifications.values()]
-			.sort((a, b) => compareRows(a, b, gtfs))
-			.map((modification) => summarize(modification, deps, now));
+			.map((modification) => summarize(modification, deps, now))
+			.sort((a, b) => compareRows(a, b, gtfs));
 		return c.json({ modifications });
 	});
 
@@ -1263,18 +1263,21 @@ function patternsFor(gtfs: StaticGtfs, routeId: string, directionId: number): Ro
 }
 
 /**
- * Par ligne, dans l'ordre du réseau, puis par sens ; en vigueur d'abord au sein d'un même sens. Le
- * reste du rangement — onglets, groupes, tri choisi — se fait dans l'interface.
+ * Par ligne, dans l'ordre du réseau, puis par titre (les modifications sans titre en dernier), puis par
+ * direction. Le reste du rangement — onglets, groupes, filtres — se fait dans l'interface.
  */
 function compareRows(
-	a: { routeId: string; directionId: number; active: boolean },
-	b: { routeId: string; directionId: number; active: boolean },
+	a: { routeId: string; description: string | null; headsigns: string[] },
+	b: { routeId: string; description: string | null; headsigns: string[] },
 	gtfs: StaticGtfs,
 ): number {
 	if (a.routeId !== b.routeId) return compareLines(gtfs, a.routeId, b.routeId);
-	if (a.directionId !== b.directionId) return a.directionId - b.directionId;
-	if (a.active !== b.active) return a.active ? -1 : 1;
-	return 0;
+	const compare = (x: string, y: string) => x.localeCompare(y, "fr", { numeric: true, sensitivity: "base" });
+	return (
+		Number(!a.description) - Number(!b.description) ||
+		compare(a.description ?? "", b.description ?? "") ||
+		compare(a.headsigns.join(" / "), b.headsigns.join(" / "))
+	);
 }
 
 /** Le nom commercial d'une ligne (« F7 », « Métro »), ou à défaut le bout de son identifiant. */
