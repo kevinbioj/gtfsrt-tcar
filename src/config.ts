@@ -240,6 +240,19 @@ export const VEHICLE_MEMORY_DURATION = Temporal.Duration.from({ minutes: 90 }).t
 export const BLOCK_CHANGE_CONFIRMATION = Temporal.Duration.from({ minutes: 5 }).total("seconds");
 
 /**
+ * Durée pendant laquelle un réseau relayé doit annoncer un véhicule sans interruption sur une autre
+ * voiture (`block_id`) que la sienne, avant qu'on l'y croie (cf. `useRelayedBlockLocks`).
+ */
+export const RELAYED_BLOCK_CHANGE_CONFIRMATION = Temporal.Duration.from({ minutes: 5 }).total("seconds");
+
+/**
+ * Temps sans course — hors du flux, ou sans course annoncée — au-delà duquel un véhicule relayé perd
+ * son verrou de voiture : la voiture qu'on lui annonce ensuite passe d'emblée (cf.
+ * `useRelayedBlockLocks`).
+ */
+export const RELAYED_BLOCK_LOCK_MEMORY = Temporal.Duration.from({ minutes: 15 }).total("seconds");
+
+/**
  * Rayon du premier arrêt de la course annoncée, en kilomètres, qui dit si un véhicule est à son
  * terminus de départ. Un changement de voiture que la source annonce au véhicule tant qu'il y est, et
  * qu'elle lui maintient sans interruption jusqu'à ce qu'il en sorte, se croit dès sa sortie, sans
@@ -442,6 +455,9 @@ export const SERVED_STOPS: ServedStop[] = [
  *    `vehicule-tc-tr`, là où TCAR les publie sous `vehicle-tc-tr` — l'autre chemin répond 204 ;
  *  - TNI passe par Hanover, sans préfixe sur ses identifiants. Le numéro de parc y est le `label` du
  *    véhicule, son `id` étant celui du boîtier embarqué.
+ *
+ * Seule exception : TAE prête parfois à un véhicule la course d'un autre, et ses véhicules sont
+ * verrouillés sur leur voiture (cf. `useRelayedBlockLocks`).
  */
 export const RELAYED_NETWORKS: RelayedNetwork[] = [
 	{
@@ -449,12 +465,14 @@ export const RELAYED_NETWORKS: RelayedNetwork[] = [
 		tripUpdatesUrl: "https://api.mrn.cityway.fr/dataflow/horaire-tc-tr/download?provider=TAE&dataFormat=GTFS-RT",
 		vehiclePositionsUrl: "https://api.mrn.cityway.fr/dataflow/vehicule-tc-tr/download?provider=TAE&dataFormat=GTFS-RT",
 		vehicleNumber: "id",
+		lockBlocks: true,
 	},
 	{
 		provider: "TNI",
 		tripUpdatesUrl: "https://mrn.geo3d.hanoverdisplays.com/api-1.0/gtfs-rt/trip-updates",
 		vehiclePositionsUrl: "https://mrn.geo3d.hanoverdisplays.com/api-1.0/gtfs-rt/vehicle-positions",
 		vehicleNumber: "label",
+		lockBlocks: false,
 	},
 ];
 

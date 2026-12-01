@@ -202,7 +202,8 @@ serviceHistory.plan(Math.floor(Date.now() / 1000));
 const roadGraph = useRoadGraph(ROAD_GRAPH_PATH);
 // Rien qu'une affaire d'affichage : on ne l'attend pas, l'interface s'en passe le temps qu'il arrive.
 const lineCartridges = useLineCartridges(LINE_CARTRIDGES_URL, LINE_CARTRIDGES_INTERVAL);
-// TAE et TNI : relayés tels quels, sans rien de la vérification qui s'applique à TCAR.
+// TAE et TNI : relayés tels quels, sans rien de la vérification qui s'applique à TCAR — hormis le
+// verrou de voiture de TAE (cf. `useRelayedBlockLocks`).
 // La ligne et le sens d'une course se lisent dans le GTFS d'abord : la source ne donne pas toujours le sens,
 // dont dépend le quai d'un arrêt éclaté.
 const relayedNetworks = useRelayedNetworks(
@@ -217,6 +218,7 @@ const relayedNetworks = useRelayedNetworks(
 		});
 	},
 	(tripId) => startTimeOf(staticGtfs.data, tripId),
+	(tripId) => staticGtfs.data.trips.get(tripId)?.blockId || undefined,
 );
 
 const hono = new Hono();

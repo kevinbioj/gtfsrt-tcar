@@ -1,6 +1,7 @@
 import GtfsRealtime from "gtfs-realtime-bindings";
 
 import { TRIP_UPDATES_INTERVAL, VEHICLE_POSITIONS_INTERVAL, VEHICLE_STALENESS } from "../config.js";
+import { useRelayedBlockLocks } from "./use-relayed-block-locks.js";
 
 export type RelayedNetwork = {
 	provider: string;
@@ -8,6 +9,11 @@ export type RelayedNetwork = {
 	vehiclePositionsUrl: string;
 	/** Le champ du descripteur de véhicule qui porte le numéro de parc. */
 	vehicleNumber: "id" | "label";
+	/**
+	 * Vrai pour verrouiller chaque véhicule sur sa voiture (`block_id`) : la source qui lui prête la
+	 * course d'une autre n'est crue qu'après confirmation (cf. `useRelayedBlockLocks`).
+	 */
+	lockBlocks: boolean;
 };
 
 /** Les trip updates d'un réseau relayé, identifiants préfixés comme ceux du GTFS. */
@@ -18,7 +24,8 @@ export type RelayedTripUpdates = { network: string; tripUpdates: GtfsRealtime.tr
  * précédent, flux par flux : un échec ponctuel laisse en place ce qu'on savait, et les positions qui
  * vieillissent sortent d'elles-mêmes du feed à la lecture.
  *
- * Les positions sortent telles quelles. Les trip updates, eux, passent ensuite par le même traitement
+ * Les positions sortent telles quelles, hormis la course qu'écarte le verrou de voiture des réseaux qui
+ * en ont un (cf. `useRelayedBlockLocks`). Les trip updates, eux, passent ensuite par le même traitement
  * que ceux de TCAR — journée de service, annulations, arrêts supprimés — qui les remanie en place :
  * c'est pourquoi on garde le flux brut, et qu'on en redonne une copie neuve à chaque lecture. Une
  * annulation levée entre-temps ne doit rien avoir effacé de ce que la source annonçait.
@@ -36,9 +43,14 @@ export function useRelayedNetworks(
 	) => string,
 	/** Le `start_time` théorique d'une course du GTFS, pour les positions (cf. `startTimeOf`). */
 	startTimeOf: (tripId: string) => string | undefined,
+	/** La voiture (`block_id`) d'une course du GTFS, pour le verrou de voiture. */
+	blockOf: (tripId: string) => string | undefined,
 ) {
 	const tripFeeds = new Map<string, Uint8Array>();
 	const vehiclePositions = new Map<string, Map<string, GtfsRealtime.transit_realtime.IVehiclePosition>>();
+	const blockLocks = new Map(
+		networks.filter(({ lockBlocks }) => lockBlocks).map(({ provider }) => [provider, useRelayedBlockLocks(blockOf)]),
+	);
 
 	async function pollVehiclePositions() {
 		await Promise.all(
@@ -46,10 +58,9 @@ export function useRelayedNetworks(
 				const { provider, vehiclePositionsUrl } = network;
 				const vehicleFeed = await loadFeed(provider, "vehicle positions", vehiclePositionsUrl);
 				if (vehicleFeed !== undefined) {
-					vehiclePositions.set(
-						provider,
-						relayVehiclePositions(network, decode(vehicleFeed), canonicalStopId, startTimeOf),
-					);
+					const positions = relayVehiclePositions(network, decode(vehicleFeed), canonicalStopId, startTimeOf);
+					blockLocks.get(provider)?.apply(positions.values(), Math.floor(Date.now() / 1000));
+					vehiclePositions.set(provider, positions);
 				}
 
 				console.log(`✓ ${provider}: ${vehiclePositions.get(provider)?.size ?? 0} vehicle positions.`);
@@ -76,9 +87,19 @@ export function useRelayedNetworks(
 		tripUpdates(): RelayedTripUpdates[] {
 			return networks.flatMap((network) => {
 				const feed = tripFeeds.get(network.provider);
-				return feed === undefined
-					? []
-					: [{ network: network.provider, tripUpdates: relayTripUpdates(network, decode(feed)) }];
+				if (feed === undefined) return [];
+
+				// Le véhicule qu'on a tenu à l'écart d'une course n'y est pas davantage nommé ici.
+				const tripUpdates = relayTripUpdates(network, decode(feed));
+				const locks = blockLocks.get(network.provider);
+				if (locks !== undefined) {
+					for (const tripUpdate of tripUpdates) {
+						const vehicleId = tripUpdate.vehicle?.id;
+						if (vehicleId && locks.rejects(vehicleId, tripUpdate.trip.tripId ?? "")) tripUpdate.vehicle = undefined;
+					}
+				}
+
+				return [{ network: network.provider, tripUpdates }];
 			});
 		},
 
