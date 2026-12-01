@@ -1,7 +1,7 @@
 import type { ModificationSummaryDto } from "@dto";
 import { cn } from "cn";
 import { LinkIcon } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
 import { LineBadge } from "@/components/line-badge";
 import { Button } from "@/components/ui/button";
@@ -9,6 +9,8 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { modificationId, plural } from "@/lib/format";
+import { matchesSearch, modificationHaystack } from "@/lib/modification-search";
+import { useLabels } from "@/lib/queries";
 
 /**
  * Associer des modifications à l'alerte : une recherche parmi celles qui ne le sont pas encore, celles
@@ -25,9 +27,18 @@ export function ModificationPicker({
 }) {
 	const [open, setOpen] = useState(false);
 	const [selected, setSelected] = useState<Set<number>>(new Set());
+	const [query, setQuery] = useState("");
+	const labelList = useLabels();
+	// Le filtre de cmdk est flou mais sensible aux accents et à l'ordre des mots : « hotel » ne trouvait
+	// pas « Hôtel », ni « travaux t1 » « T1 … Travaux ». On cherche comme dans le tableau Modifications.
+	const haystacks = useMemo(() => {
+		const labels = new Map((labelList.data ?? []).map((entry) => [entry.labelId, entry]));
+		return new Map(modifications.map((entry) => [entry.uid, modificationHaystack(entry, labels)]));
+	}, [modifications, labelList.data]);
 	// Déjà dans l'ordre du serveur : par ligne, puis par titre, puis par direction.
-	const cited = modifications.filter((entry) => lines.has(entry.routeId));
-	const others = modifications.filter((entry) => !lines.has(entry.routeId));
+	const found = modifications.filter((entry) => matchesSearch(haystacks.get(entry.uid) ?? "", query));
+	const cited = found.filter((entry) => lines.has(entry.routeId));
+	const others = found.filter((entry) => !lines.has(entry.routeId));
 
 	const toggle = (uid: number) =>
 		setSelected((current) => {
@@ -41,7 +52,7 @@ export function ModificationPicker({
 		return (
 			<CommandItem
 				key={entry.uid}
-				value={`${modificationId(entry.uid)} ${entry.line.line} ${entry.headsigns.join(" ")} ${entry.description ?? ""} ${entry.fromStop ?? ""}`}
+				value={String(entry.uid)}
 				onSelect={() => toggle(entry.uid)}
 				aria-checked={checked}
 				className="gap-2.5"
@@ -64,7 +75,10 @@ export function ModificationPicker({
 			open={open}
 			onOpenChange={(next) => {
 				setOpen(next);
-				if (!next) setSelected(new Set());
+				if (!next) {
+					setSelected(new Set());
+					setQuery("");
+				}
 			}}
 		>
 			<PopoverTrigger asChild>
@@ -74,8 +88,8 @@ export function ModificationPicker({
 				</Button>
 			</PopoverTrigger>
 			<PopoverContent align="end" className="w-[500px] p-0">
-				<Command>
-					<CommandInput placeholder="Identifiant, ligne, direction, arrêt…" />
+				<Command shouldFilter={false}>
+					<CommandInput placeholder="Identifiant, ligne, direction, arrêt…" value={query} onValueChange={setQuery} />
 					<CommandList>
 						<CommandEmpty>Aucune modification ne correspond.</CommandEmpty>
 						{cited.length > 0 ? <CommandGroup heading="Lignes de l'alerte">{cited.map(item)}</CommandGroup> : null}
@@ -91,9 +105,11 @@ export function ModificationPicker({
 						disabled={selected.size === 0}
 						onClick={() => {
 							// Dans l'ordre de la liste plutôt que dans celui des clics.
-							onPick([...cited, ...others].map((entry) => entry.uid).filter((uid) => selected.has(uid)));
+							// Toute la sélection, même ce que la recherche en cours masque, dans l'ordre du serveur.
+							onPick(modifications.map((entry) => entry.uid).filter((uid) => selected.has(uid)));
 							setOpen(false);
 							setSelected(new Set());
+							setQuery("");
 						}}
 					>
 						Associer
