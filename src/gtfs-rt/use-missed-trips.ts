@@ -262,13 +262,16 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Rest
 
 			// Une course soustraite au constat n'est plus publiée supprimée, même constatée avant
 			// l'exemption — ou par un producteur qui ne la connaissait pas. Une course qui a retrouvé un
-			// véhicule ne l'est plus non plus : le constat tombe, et se refera si elle le perd encore.
-			for (const [run, { tripId, date, reason }] of missed) {
+			// véhicule ne l'est plus non plus : le constat tombe, et se refera si elle le perd encore. Une
+			// course dont le départ théorique n'est pas venu ne peut être orpheline, non plus : le constat
+			// tenait d'un départ annoncé pour un autre exemplaire (cf. `evaluate`).
+			for (const [run, { tripId, date, reason, schedule }] of missed) {
 				// Supprimée à la main : elle ne tombe que rétablie.
 				if (reason === "manual") continue;
 				const midnight = days.find((day) => day.date === date)?.midnight;
 				const isExempt = midnight === undefined || exempt(tripId, midnight);
-				if (!isExempt && !isAttached(run, nowSeconds)) continue;
+				const isDue = midnight !== undefined && midnight + schedule.departure.time <= nowSeconds;
+				if (!isExempt && isDue && !isAttached(run, nowSeconds)) continue;
 				missed.delete(run);
 				restoredAt.delete(run);
 			}
@@ -291,6 +294,10 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Rest
 						if (departure === undefined || arrival === undefined) continue;
 						const judgedFrom = departure + attachmentDelay(gtfs, tripId);
 						if (judgedFrom + MISSED_TRIP_GRACE > nowSeconds || arrival < nowSeconds) continue;
+						// Le départ annoncé ne devance jamais de beaucoup le théorique : une course dont celui-ci
+						// n'est pas venu n'est pas partie, quoi qu'on lui prête.
+						const scheduledDeparture = gtfs.tripDepartures.get(tripId);
+						if (scheduledDeparture === undefined || midnight + scheduledDeparture > nowSeconds) continue;
 
 						// Orpheline : jamais de véhicule, ou plus depuis ORPHAN_TRIP_DELAY.
 						const lastAttached = attachedAt.get(run);

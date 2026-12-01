@@ -1164,7 +1164,8 @@ function freshDestination(vehicleId: string, nowSeconds: number): string {
 function departureOf(run: ServiceRun | undefined, days: readonly ServiceDay[]): number | undefined {
 	if (run === undefined) return undefined;
 
-	const realtime = store.tripDepartures.get(run.tripId);
+	// Celui de cet exemplaire-là : après minuit, celui d'hier — parti — ne dit rien de celui du jour.
+	const realtime = store.tripDepartures.get(tripRun(run.tripId, run.date));
 	if (realtime !== undefined) return realtime;
 
 	const midnight = days.find(({ date }) => date === run.date)?.midnight;
@@ -1396,9 +1397,9 @@ async function pollTripUpdates() {
 			// Le départ annoncé pour la course, avant que les suppressions d'arrêt ne remanient l'horaire.
 			// Les lignes sans vrai temps réel n'y ont pas droit : la source y rebadge l'horaire théorique,
 			// son « départ » n'en dirait pas plus que le GTFS statique.
-			if (resolvedTripId && realtime) {
+			if (resolvedTripId && startDate && realtime) {
 				const departure = announcedDeparture(entity.tripUpdate, resolvedTripId);
-				if (departure !== undefined) store.tripDepartures.set(resolvedTripId, departure);
+				if (departure !== undefined) store.tripDepartures.set(tripRun(resolvedTripId, startDate), departure);
 			}
 
 			// Les arrêts que la source a déjà quittés, mais dont l'heure théorique n'est pas encore venue :

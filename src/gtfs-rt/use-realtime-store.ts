@@ -21,9 +21,10 @@ export function useRealtimeStore() {
 		 */
 		detourItineraries: new Map() as DetourItineraries,
 		/**
-		 * tripId → départ annoncé pour cette course, en secondes epoch. Il n'y figure que lorsque le
-		 * flux couvre bien le premier arrêt de la course : passé le départ, il n'en parle plus, et le
-		 * deuxième arrêt ne dirait pas quand elle est partie.
+		 * Course (cf. `tripRun`) → départ annoncé pour cet exemplaire, en secondes epoch. Il n'y figure
+		 * que lorsque le flux couvre bien le premier arrêt de la course : passé le départ, il n'en parle
+		 * plus, et le deuxième arrêt ne dirait pas quand elle est partie. La journée compte : après
+		 * minuit, l'exemplaire d'hier roule encore sous le même tripId que celui du jour.
 		 */
 		tripDepartures: new Map<string, number>(),
 	};
