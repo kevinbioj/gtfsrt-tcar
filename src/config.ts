@@ -243,7 +243,7 @@ export const BLOCK_CHANGE_CONFIRMATION = Temporal.Duration.from({ minutes: 5 }).
  * Durée pendant laquelle un réseau relayé doit annoncer un véhicule sans interruption sur une autre
  * voiture (`block_id`) que la sienne, avant qu'on l'y croie (cf. `useRelayedBlockLocks`).
  */
-export const RELAYED_BLOCK_CHANGE_CONFIRMATION = Temporal.Duration.from({ minutes: 5 }).total("seconds");
+export const RELAYED_BLOCK_CHANGE_CONFIRMATION = Temporal.Duration.from({ minutes: 10 }).total("seconds");
 
 /**
  * Temps sans course — hors du flux, ou sans course annoncée — au-delà duquel un véhicule relayé perd
