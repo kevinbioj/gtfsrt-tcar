@@ -292,6 +292,40 @@ export const RUN_OVER_MARGIN = Temporal.Duration.from({ minutes: 15 }).total("se
 export const OFF_ROUTE_LIMIT = Temporal.Duration.from({ minutes: 10 }).total("seconds");
 
 /**
+ * Terminus où le SAE perd les véhicules à quai, et où l'on assure soi-même la relève : arrivé au bout
+ * d'une course, le véhicule que la source ne voit plus passe sur la course suivante de sa voiture, qui
+ * part du même terminus (cf. `handOverAtTerminus`).
+ *
+ * Le métro à Boulingrin : mesuré le 2026-12-02, une rame à quai A, C ou D cesse d'être réhorodatée dès
+ * qu'elle y entre — parfois dès Beauvoisine —, le SAE republiant tel quel son dernier relevé, sur la
+ * course qu'elle vient d'achever. Elle n'y réapparaît, sur la course suivante de sa voiture, qu'une fois
+ * repartie : le 841 arrivé à 8 h 47 (quai A), muet jusqu'à 8 h 56 et retrouvé à Beauvoisine. Au quai B,
+ * le SAE la suit et la bascule lui-même. Le GTFS fait toujours repartir une rame du quai où elle est
+ * arrivée, 4 à 12 minutes plus tard.
+ *
+ *  - `routeId` : identifiant GTFS de la ligne ;
+ *  - `stopIds` : quais du terminus, tels que le GTFS les dessert. La course achevée doit y finir, la
+ *    suivante en partir.
+ */
+export const HANDOVER_TERMINI: { routeId: string; stopIds: string[] }[] = [
+	{ routeId: "TCAR:90", stopIds: ["TCAR:ABOU", "TCAR:BBOU", "TCAR:CBOU", "TCAR:DBOU"] },
+];
+
+/**
+ * Silence de la source au-delà duquel un véhicule au bout de sa course, à l'un des terminus de
+ * {@link HANDOVER_TERMINI}, passe pour perdu à quai : on le bascule alors sur la course suivante de sa
+ * voiture. Le SAE réhorodate un véhicule qu'il voit toutes les 25 à 40 secondes.
+ */
+export const HANDOVER_SILENCE = Temporal.Duration.from({ seconds: 90 }).total("seconds");
+
+/**
+ * Battement maximal entre l'arrivée d'une course à l'un des terminus de {@link HANDOVER_TERMINI} et le
+ * départ de la suivante de sa voiture pour qu'on y bascule le véhicule perdu : au-delà, la voiture
+ * marque une pause, ou rentre, et rien ne dit où le véhicule l'attend. Le métro en compte 4 à 12 minutes.
+ */
+export const HANDOVER_MAX_LAYOVER = Temporal.Duration.from({ minutes: 20 }).total("seconds");
+
+/**
  * Âge au-delà duquel un relevé de vérification — flux Astuce comme instantané SAE — ne confirme plus
  * rien. Une source muette et une source périmée reviennent au même : elles ne valident pas.
  */

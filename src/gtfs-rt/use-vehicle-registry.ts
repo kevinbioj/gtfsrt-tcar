@@ -45,6 +45,12 @@ export type RegisteredVehicle = {
 	 * d'avant ce champ — elle passe alors pour la plus ancienne (cf. {@link dedupe}).
 	 */
 	assignedAt?: number;
+	/**
+	 * Date jusqu'à laquelle l'entrée reste émise quoi qu'il arrive, en secondes epoch : l'arrivée de la
+	 * course sur laquelle on a soi-même basculé un véhicule que la source a perdu (cf. {@link holdUntil}).
+	 * `undefined` hors de ce cas. Une publication la remet à zéro, comme le retrait de la course.
+	 */
+	heldUntil?: number;
 };
 
 /**
@@ -80,6 +86,11 @@ export function useVehicleRegistry(restored: Iterable<readonly [string, Register
 		/** Vrai si le véhicule a déjà été vu en circulation, c'est-à-dire publié au moins une fois. */
 		has(vehicleId: string): boolean {
 			return vehicles.has(vehicleId);
+		},
+
+		/** L'entrée du véhicule telle qu'elle sera émise, `undefined` s'il n'a jamais été publié. */
+		entity(vehicleId: string): GtfsRealtime.transit_realtime.IVehiclePosition | undefined {
+			return vehicles.get(vehicleId)?.entity;
 		},
 
 		/**
@@ -142,6 +153,7 @@ export function useVehicleRegistry(restored: Iterable<readonly [string, Register
 			registered.entity = rest;
 			registered.departsAt = undefined;
 			registered.assignedAt = undefined;
+			registered.heldUntil = undefined;
 		},
 
 		/**
@@ -189,6 +201,16 @@ export function useVehicleRegistry(restored: Iterable<readonly [string, Register
 				}
 			}
 			return released;
+		},
+
+		/**
+		 * Garde l'entrée émise jusqu'à `until` (secondes epoch), immobile ou non : la course qu'on a
+		 * soi-même prêtée à un véhicule perdu par la source court jusqu'à son arrivée, et lui avec. La
+		 * prochaine publication lève la garde.
+		 */
+		holdUntil(vehicleId: string, until: number): void {
+			const registered = vehicles.get(vehicleId);
+			if (registered !== undefined) registered.heldUntil = until;
 		},
 
 		/**
@@ -245,6 +267,7 @@ export function useVehicleRegistry(restored: Iterable<readonly [string, Register
 			for (const [vehicleId, registered] of vehicles) {
 				if (nowSeconds - registered.movedAt <= VEHICLE_MEMORY_DURATION) continue;
 				if (awaitsDeparture(registered.departsAt, nowSeconds)) continue;
+				if (isHeld(registered, nowSeconds)) continue;
 				vehicles.delete(vehicleId);
 				forgotten += 1;
 			}
@@ -272,8 +295,17 @@ export function useVehicleRegistry(restored: Iterable<readonly [string, Register
 
 /**
  * Vrai si l'entrée est encore émise : son dernier mouvement date de moins de {@link VEHICLE_STALENESS},
- * ou elle attend son départ.
+ * elle attend son départ, ou elle est gardée jusqu'à l'arrivée de sa course (cf. `holdUntil`).
  */
 function isPublishable(registered: RegisteredVehicle, nowSeconds: number): boolean {
-	return nowSeconds - registered.movedAt <= VEHICLE_STALENESS || awaitsDeparture(registered.departsAt, nowSeconds);
+	return (
+		nowSeconds - registered.movedAt <= VEHICLE_STALENESS ||
+		awaitsDeparture(registered.departsAt, nowSeconds) ||
+		isHeld(registered, nowSeconds)
+	);
+}
+
+/** Vrai tant que l'entrée est gardée dans le feed (cf. {@link RegisteredVehicle.heldUntil}). */
+function isHeld(registered: RegisteredVehicle, nowSeconds: number): boolean {
+	return registered.heldUntil !== undefined && nowSeconds <= registered.heldUntil;
 }

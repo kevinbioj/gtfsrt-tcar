@@ -12,6 +12,9 @@ import {
 	DETOURS_DB_PATH,
 	FEED_FETCH_TIMEOUT,
 	GTFS_CHECK_INTERVAL,
+	HANDOVER_MAX_LAYOVER,
+	HANDOVER_SILENCE,
+	HANDOVER_TERMINI,
 	HISTORY_DB_PATH,
 	LEGACY_BACKFILLED_STOPS,
 	LEGACY_GTFS_URL,
@@ -34,6 +37,7 @@ import {
 	STOP_TIME_RETENTION,
 	TRIP_UPDATES_INTERVAL,
 	TRIP_UPDATES_URL,
+	VEHICLE_MEMORY_DURATION,
 	VEHICLE_MONITORING_INTERVAL,
 	VEHICLE_MONITORING_URL,
 	VEHICLE_POSITIONS_INTERVAL,
@@ -162,6 +166,19 @@ const announcedRuns = new Map<string, string>();
  * c'est ce qui dit quand on l'y croit (cf. {@link BLOCK_CHANGE_CONFIRMATION}, {@link ORIGIN_RADIUS}).
  */
 const blockChanges = new Map<string, { voiture: string; since: number; seenAtOrigin: boolean }>();
+/**
+ * Véhicule → date la plus récente à laquelle une source l'a relevé, en secondes epoch : c'est son
+ * silence qui dit qu'elle l'a perdu (cf. {@link HANDOVER_SILENCE}). La plus récente jamais vue, et non
+ * celle du relevé en cours : le SAE ressort par moments de vieux relevés.
+ */
+const sourceSeenAt = new Map<string, number>();
+/**
+ * Véhicule perdu à quai qu'on a soi-même basculé sur la course suivante de sa voiture (cf.
+ * `handOverAtTerminus`) → date de son dernier relevé, en secondes epoch. Ce que la source en dit
+ * jusque-là — le relevé qu'elle republie tel quel, sur la course achevée — n'a plus rien à apprendre :
+ * seul un relevé plus récent le lui rend.
+ */
+const handovers = new Map<string, number>();
 const vehicleOccupancyStatuses = useVehicleOccupancyStatuses();
 const vehicleFleet = await useVehicleFleet(VEHICLES_URL, VEHICLES_INTERVAL);
 
@@ -540,6 +557,9 @@ async function poll() {
 	lineLocks.prune(nowSeconds);
 	for (const vehicleId of announcedRuns.keys()) if (!registry.has(vehicleId)) announcedRuns.delete(vehicleId);
 	for (const vehicleId of blockChanges.keys()) if (!registry.has(vehicleId)) blockChanges.delete(vehicleId);
+	for (const vehicleId of handovers.keys()) if (!registry.has(vehicleId)) handovers.delete(vehicleId);
+	for (const [vehicleId, seenAt] of sourceSeenAt)
+		if (nowSeconds - seenAt > VEHICLE_MEMORY_DURATION) sourceSeenAt.delete(vehicleId);
 
 	// Journées de service auxquelles une course annoncée peut appartenir, calculées une fois pour tout
 	// le relevé : le calendrier ne change pas d'un véhicule à l'autre.
@@ -562,6 +582,7 @@ async function poll() {
 	let changingBlock = 0;
 	let finishedRuns = 0;
 	let regressions = 0;
+	let awaitingHandover = 0;
 	/** Les véhicules dont la course vient d'être confirmée par la source, ce relevé-ci. */
 	const confirmed = new Set<string>();
 
@@ -611,6 +632,22 @@ async function poll() {
 				: ({ source: "cityway", position, timestamp: Number(vehicle.timestamp ?? 0) } as const);
 
 		if (reading.source === "astuce") preferredPositions += 1;
+
+		const lastSeenAt = Math.max(sourceSeenAt.get(vehicleId) ?? 0, reading.timestamp);
+		sourceSeenAt.set(vehicleId, lastSeenAt);
+
+		// Basculé par nos soins sur la course suivante de sa voiture, le véhicule perdu à quai n'a rien
+		// de neuf à dire tant que la source republie son dernier relevé, sur la course achevée : le
+		// relayer le ramènerait en arrière. Seul un relevé plus récent le lui rend (cf. `handOverAtTerminus`).
+		const silentSince = handovers.get(vehicleId);
+		if (silentSince !== undefined) {
+			if (reading.timestamp <= silentSince) {
+				awaitingHandover += 1;
+				continue;
+			}
+			handovers.delete(vehicleId);
+			console.log(`\t↻ ${vehicleId.padEnd(4, " ")}  retrouvé par la source après sa relève au terminus.`);
+		}
 
 		// Qu'une source cesse elle-même de réhorodater un véhicule est un aveu : elle l'a perdu. Le
 		// contrôle porte sur le relevé retenu — un véhicule que le SAE a lâché mais qu'Astuce voit frais
@@ -918,6 +955,40 @@ async function poll() {
 		);
 	}
 
+	// Le SAE perd les rames à quai à Boulingrin, et ne les retrouve qu'une fois reparties : on les bascule
+	// nous-mêmes sur la course suivante de leur voiture, qui les y attend (cf. `handOverAtTerminus`).
+	// Seul compte le silence de la source : le relevé qu'elle republie tel quel, sur la course achevée,
+	// passe la vérification comme un autre tant qu'il n'a pas {@link VEHICLE_STALENESS}.
+	//
+	// Le véhicule basculé reste dans le feed au moins jusqu'à l'arrivée de sa nouvelle course, que la
+	// source le retrouve ou non en route : le métro qui part vers Technopôle ne lui réapparaît qu'un
+	// quart d'heure plus loin. L'arrivée suit les trip updates, d'où la garde reprise à chaque relevé.
+	let handedOver = 0;
+	for (const { vehicleId, tripId, date, movedAt } of registry.assignments(nowSeconds)) {
+		if (handovers.has(vehicleId)) {
+			const arrival = runArrival(tripId, date, candidateDays);
+			if (arrival !== undefined) registry.holdUntil(vehicleId, arrival);
+			continue;
+		}
+		const seenAt = sourceSeenAt.get(vehicleId);
+		if (seenAt === undefined || nowSeconds - seenAt < HANDOVER_SILENCE) continue;
+
+		const next = handOverAtTerminus(vehicleId, { tripId, date }, candidateDays, nowSeconds);
+		if (next === undefined) continue;
+
+		handovers.set(vehicleId, seenAt);
+		// La course lui revient comme s'il la réclamait : un autre que le SAE y mettrait à quai ne la lui
+		// prend pas sur une annonce fugace (cf. `holderOf`).
+		announcedRuns.set(vehicleId, tripRun(next.run.tripId, next.run.date));
+		registry.publish(vehicleId, next.entity, movedAt, departureOf(next.run, candidateDays));
+		const arrival = runArrival(next.run.tripId, next.run.date, candidateDays);
+		if (arrival !== undefined) registry.holdUntil(vehicleId, arrival);
+		handedOver += 1;
+		console.log(
+			`\t↻ ${vehicleId.padEnd(4, " ")}  ${(next.entity.trip?.routeId ?? "").padEnd(10, " ")} — muet depuis ${Math.round((nowSeconds - seenAt) / 60)} min au terminus de la course ${tripId} : relève sur la course ${next.run.tripId}.`,
+		);
+	}
+
 	// Ce que les règles du relevé ne voient pas, faute d'annonce à juger : un véhicule ne garde pas une
 	// course finie, ni une qu'il ne suit plus — loin de son tracé depuis {@link OFF_ROUTE_LIMIT} sans que
 	// la source la lui confirme —, et une course n'a jamais deux véhicules (cf. `dedupe`). Il sort alors
@@ -990,7 +1061,7 @@ async function poll() {
 	);
 
 	console.log(
-		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyOnly.length} known only to it, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${changingBlock} awaiting a block change, ${finishedRuns} on a finished trip, ${regressions} back on a previous trip, ${dropped} trips dropped, ${unlocated} unlocated, ${forgotten} forgotten).`,
+		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyOnly.length} known only to it, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${changingBlock} awaiting a block change, ${finishedRuns} on a finished trip, ${regressions} back on a previous trip, ${handedOver} handed over at a terminus, ${awaitingHandover} silent since their handover, ${dropped} trips dropped, ${unlocated} unlocated, ${forgotten} forgotten).`,
 	);
 }
 
@@ -1064,6 +1135,96 @@ function precedesFinished(
 
 	const arrival = runArrival(claimed.tripId, claimed.date, days);
 	return arrival !== undefined && nowSeconds > arrival;
+}
+
+/**
+ * La relève d'un véhicule que la source a perdu au bout de sa course, à l'un des terminus de
+ * {@link HANDOVER_TERMINI} : la course suivante de sa voiture, et l'entrée qui l'y met à quai, au
+ * premier arrêt. `undefined` quand rien ne permet de l'y croire :
+ *
+ *  - la course ne finit pas à l'un de ces terminus, ou le véhicule n'a pas été situé sur son dernier
+ *    interarrêt — perdu plus tôt, rien ne dit qu'il est arrivé ;
+ *  - son arrivée n'est pas passée (cf. `runArrival`) : il roule peut-être encore ;
+ *  - sa voiture n'a pas de course suivante au départ du même terminus, dans les
+ *    {@link HANDOVER_MAX_LAYOVER} — elle s'arrête là, ou marque une pause ;
+ *  - un autre véhicule tient déjà cette course-là.
+ *
+ * Le véhicule reste ensuite dans le feed jusqu'à l'arrivée de cette course-là, au moins (cf.
+ * `holdUntil`) — à quai, faute de position plus fraîche —, à moins que la source ne le retrouve en route.
+ */
+function handOverAtTerminus(
+	vehicleId: string,
+	run: ServiceRun,
+	days: readonly ServiceDay[],
+	nowSeconds: number,
+): { run: ServiceRun; entity: GtfsRealtime.transit_realtime.IVehiclePosition } | undefined {
+	const gtfs = staticGtfs.data;
+	const meta = gtfs.trips.get(run.tripId);
+	const terminus = HANDOVER_TERMINI.find(({ routeId }) => routeId === meta?.routeId);
+	const stops = gtfs.tripStopSequences.get(run.tripId);
+	const last = stops?.at(-1);
+	if (meta === undefined || terminus === undefined || stops === undefined || last === undefined) return undefined;
+	if (!terminus.stopIds.includes(last.stopId)) return undefined;
+
+	const entity = registry.entity(vehicleId);
+	const located = stops.findIndex(({ stopSequence }) => stopSequence === entity?.currentStopSequence);
+	if (entity === undefined || located < stops.length - 2) return undefined;
+
+	const arrival = runArrival(run.tripId, run.date, days);
+	if (arrival === undefined || nowSeconds < arrival) return undefined;
+
+	const day = days.find(({ date }) => date === run.date);
+	const departure = gtfs.tripDepartures.get(run.tripId);
+	const scheduledArrival = gtfs.tripArrivals.get(run.tripId);
+	if (!meta.blockId || day === undefined || departure === undefined || scheduledArrival === undefined) return undefined;
+
+	let next: { tripId: string; departure: number } | undefined;
+	for (const serviceId of day.services) {
+		for (const tripId of gtfs.serviceTrips.get(serviceId) ?? []) {
+			if (gtfs.trips.get(tripId)?.blockId !== meta.blockId) continue;
+			const candidate = gtfs.tripDepartures.get(tripId);
+			if (candidate === undefined || candidate <= departure) continue;
+			if (next === undefined || candidate < next.departure) next = { tripId, departure: candidate };
+		}
+	}
+	if (next === undefined || next.departure - scheduledArrival > HANDOVER_MAX_LAYOVER) return undefined;
+
+	const nextMeta = gtfs.trips.get(next.tripId);
+	const origin = gtfs.tripStopSequences.get(next.tripId)?.[0];
+	if (nextMeta === undefined || origin === undefined || !terminus.stopIds.includes(origin.stopId)) return undefined;
+
+	const holder = registry.holderOf(next.tripId, run.date, vehicleId, nowSeconds);
+	if (holder !== undefined) {
+		console.warn(
+			`\t✘ ${vehicleId.padEnd(4, " ")}  ${meta.routeId.padEnd(10, " ")} — perdu au terminus, mais la course suivante de sa voiture, ${next.tripId}, est tenue par ${holder}.`,
+		);
+		return undefined;
+	}
+
+	const coordinates = gtfs.stopCoordinates.get(origin.stopId);
+	return {
+		run: { tripId: next.tripId, date: run.date },
+		entity: {
+			...entity,
+			trip: {
+				tripId: next.tripId,
+				routeId: nextMeta.routeId,
+				directionId: nextMeta.directionId,
+				startTime: startTimeOf(gtfs, next.tripId),
+				startDate: run.date,
+				scheduleRelationship: GtfsRealtime.transit_realtime.TripDescriptor.ScheduleRelationship.SCHEDULED,
+			},
+			// À quai au premier arrêt de la course suivante : le GTFS dit sur lequel elle part, la source ne
+			// le sait pas.
+			position:
+				coordinates === undefined
+					? entity.position
+					: { latitude: coordinates.latitude, longitude: coordinates.longitude },
+			currentStopSequence: origin.stopSequence,
+			stopId: origin.stopId,
+			currentStatus: GtfsRealtime.transit_realtime.VehiclePosition.VehicleStopStatus.STOPPED_AT,
+		},
+	};
 }
 
 /**
