@@ -429,6 +429,7 @@ export const LINE_DESTINATIONS = new Map<string, string[]>([
 			"Saint-Julien",
 			"J.F. Kennedy",
 			"Georges Braque",
+			"Europe",
 			"Honoré de Balzac",
 			"HDV Sotteville",
 			"Toit Familial",
