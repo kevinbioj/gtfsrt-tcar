@@ -173,6 +173,18 @@ const blockChanges = new Map<string, { voiture: string; since: number; seenAtOri
  */
 const sourceSeenAt = new Map<string, number>();
 /**
+ * Véhicule → date du plus récent relevé que le SAE en a donné, en secondes epoch. Un relevé plus
+ * ancien est un reliquat : le SAE garde, à côté de la course en cours, des entités figées à leur
+ * dernier relevé — course achevée, course d'une autre voiture. Quand la course en cours sort sous un
+ * autre véhicule, ou manque au relevé, c'est l'une d'elles qui reste la plus fraîche, et la relayer
+ * ramène le véhicule en arrière avec sa vieille date. Mesuré le 2026-12-03 : 183 fois en 30 min sur
+ * 60 véhicules, 307 m de recul en médiane (jusqu'à 4,3 km) ; le bon relevé revient 20 s plus tard.
+ *
+ * Tenue à part de {@link sourceSeenAt}, qui mêle les dates des autres flux : seule une date du SAE
+ * périme un relevé du SAE.
+ */
+const freshestSaeRecord = new Map<string, number>();
+/**
  * Véhicule perdu à quai qu'on a soi-même basculé sur la course suivante de sa voiture (cf.
  * `handOverAtTerminus`) → date de son dernier relevé, en secondes epoch. Ce que la source en dit
  * jusque-là — le relevé qu'elle republie tel quel, sur la course achevée — n'a plus rien à apprendre :
@@ -560,6 +572,8 @@ async function poll() {
 	for (const vehicleId of handovers.keys()) if (!registry.has(vehicleId)) handovers.delete(vehicleId);
 	for (const [vehicleId, seenAt] of sourceSeenAt)
 		if (nowSeconds - seenAt > VEHICLE_MEMORY_DURATION) sourceSeenAt.delete(vehicleId);
+	for (const [vehicleId, recordedAt] of freshestSaeRecord)
+		if (nowSeconds - recordedAt > VEHICLE_MEMORY_DURATION) freshestSaeRecord.delete(vehicleId);
 
 	// Journées de service auxquelles une course annoncée peut appartenir, calculées une fois pour tout
 	// le relevé : le calendrier ne change pas d'un véhicule à l'autre.
@@ -583,6 +597,7 @@ async function poll() {
 	let finishedRuns = 0;
 	let regressions = 0;
 	let awaitingHandover = 0;
+	let outdatedRecords = 0;
 	/** Les véhicules dont la course vient d'être confirmée par la source, ce relevé-ci. */
 	const confirmed = new Set<string>();
 
@@ -620,6 +635,19 @@ async function poll() {
 		const vehicleId = sourceVehicleId(vehicle?.vehicle?.id);
 		const position = vehicle?.position;
 		if (!vehicleId || !position || !vehicle.trip?.tripId) continue;
+
+		// Plus ancien que ce que le SAE a déjà dit du véhicule : c'est une entité figée qui ressort,
+		// faute de mieux, le temps que sa course en cours revienne (cf. `freshestSaeRecord`). Rien n'en
+		// est relayé, ni course ni position ; le véhicule garde ce que le dernier relevé frais a posé.
+		if (!legacyVehicles.has(vehicle)) {
+			const recordedAt = Number(vehicle.timestamp ?? 0);
+			const freshest = freshestSaeRecord.get(vehicleId) ?? 0;
+			if (recordedAt < freshest) {
+				outdatedRecords += 1;
+				continue;
+			}
+			freshestSaeRecord.set(vehicleId, recordedAt);
+		}
 
 		// D'où vient la position qu'on publiera. Le flux SAE sort par moments des coordonnées
 		// aberrantes ; l'ancien GTFS-RT, lui, reste juste. On le préfère donc chaque fois qu'il a
@@ -1061,7 +1089,7 @@ async function poll() {
 	);
 
 	console.log(
-		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyOnly.length} known only to it, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${changingBlock} awaiting a block change, ${finishedRuns} on a finished trip, ${regressions} back on a previous trip, ${handedOver} handed over at a terminus, ${awaitingHandover} silent since their handover, ${dropped} trips dropped, ${unlocated} unlocated, ${forgotten} forgotten).`,
+		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyOnly.length} known only to it, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${outdatedRecords} older than already seen, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${changingBlock} awaiting a block change, ${finishedRuns} on a finished trip, ${regressions} back on a previous trip, ${handedOver} handed over at a terminus, ${awaitingHandover} silent since their handover, ${dropped} trips dropped, ${unlocated} unlocated, ${forgotten} forgotten).`,
 	);
 }
 
