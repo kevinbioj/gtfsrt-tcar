@@ -182,6 +182,19 @@ const MIGRATIONS: readonly string[] = [
 		PRIMARY KEY (course_uid, stop_sequence)
 	) STRICT, WITHOUT ROWID;
 	`,
+	`
+	-- Le véhicule qui attendait au terminus n'était inscrit qu'une fois en route vers l'arrêt suivant : c'est
+	-- cet arrêt qu'on retenait comme premier. Son passage au terminus, daté avant qu'on l'inscrive, dit
+	-- qu'on l'y avait situé.
+	UPDATE course_vehicles AS v
+	SET first_stop_id = (SELECT c.origin_stop_id FROM courses c WHERE c.course_uid = v.course_uid)
+	WHERE EXISTS (
+		SELECT 1 FROM courses c JOIN course_passages p USING (course_uid)
+		WHERE c.course_uid = v.course_uid AND p.vehicle_id = v.vehicle_id
+		AND p.stop_id = c.origin_stop_id AND p.passed_at <= v.first_seen_at
+		AND v.first_stop_id IS NOT c.origin_stop_id
+	);
+	`,
 ];
 
 /**
@@ -419,7 +432,7 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 		setCancelled: db.prepare("UPDATE courses SET cancelled = ? WHERE course_uid = ?"),
 		upsertVehicle: db.prepare(
 			`INSERT INTO course_vehicles (course_uid, vehicle_id, first_seen_at, last_seen_at, first_stop_id, last_stop_id)
-			 VALUES (?1, ?2, ?3, ?3, ?4, ?4)
+			 VALUES (?1, ?2, ?3, ?3, ?4, ?5)
 			 ON CONFLICT (course_uid, vehicle_id) DO UPDATE SET last_seen_at = MAX(last_seen_at, excluded.last_seen_at),
 			 first_stop_id = COALESCE(first_stop_id, excluded.first_stop_id),
 			 last_stop_id = COALESCE(excluded.last_stop_id, last_stop_id)`,
@@ -536,6 +549,11 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 	 * de sa position et celui du relevé : c'est de là qu'on date les arrêts qu'il franchit au relevé suivant.
 	 */
 	const tracks = new Map<string, { sequence: number; stopped: boolean; at: number; seenAt: number }>();
+	/**
+	 * « course|véhicule » → le quai où il attend le départ, avant qu'on l'inscrive sur la course : c'est
+	 * le premier où on l'a situé, et non celui vers lequel il roule quand on l'inscrit.
+	 */
+	const waitingAt = new Map<string, string>();
 	/** Course → ce qui est écrit de son constat de non-honneur, pour ne réécrire que ce qui change. */
 	const missWrites = new Map<number, string>();
 
@@ -699,7 +717,7 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 		activeDates = dates;
 
 		const keeps = (uid: number) => active.has(uid);
-		for (const map of [vehicleWrites, tracks]) {
+		for (const map of [vehicleWrites, tracks, waitingAt]) {
 			for (const key of map.keys()) if (!keeps(Number(key.split("|")[0]))) map.delete(key);
 		}
 		for (const map of [realtimeWrites, live, missWrites]) {
@@ -1005,12 +1023,16 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 				// rattaché à la course qu'une fois parti : situé au-delà du premier arrêt, ou, faute de le
 				// situer, passé l'heure de départ. Celui qui l'attend à quai ne l'a pas encore prise.
 				recordPassages(gtfs, uid, observation, nowSeconds);
+				const key = `${uid}|${vehicleId}`;
 				const first = gtfs.tripStopSequences.get(run.tripId)?.[0]?.stopSequence;
 				const leftTerminus =
 					observation.stopSequence !== null && first !== undefined
 						? observation.stopSequence > first
 						: nowSeconds >= departsAt;
-				if (!leftTerminus) continue;
+				if (!leftTerminus) {
+					if (stopId !== null) waitingAt.set(key, stopId);
+					continue;
+				}
 
 				// Revu après plus d'une fenêtre d'absence, il repart d'une nouvelle présence : c'est ce qui
 				// départage, pendant une relève, celui qui arrive de celui qui reste en rade.
@@ -1021,7 +1043,6 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 				onCourse.set(vehicleId, { since, at: nowSeconds });
 				live.set(uid, onCourse);
 
-				const key = `${uid}|${vehicleId}`;
 				const written = vehicleWrites.get(key);
 				if (
 					written !== undefined &&
@@ -1030,9 +1051,13 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 					!(written.at < departsAt && nowSeconds >= departsAt)
 				)
 					continue;
-				statements.upsertVehicle.run(uid, vehicleId, nowSeconds, stopId);
+				// Le premier quai n'est retenu qu'à la première écriture : celui où il attendait, s'il attendait.
+				const firstStopId = waitingAt.get(key) ?? stopId;
+				statements.upsertVehicle.run(uid, vehicleId, nowSeconds, firstStopId, stopId);
+				if (firstStopId !== null && firstStopId !== stopId) recordStop(gtfs, firstStopId);
 				if (stopId !== null && stopId !== written?.stopId) recordStop(gtfs, stopId);
 				vehicleWrites.set(key, { at: nowSeconds, stopId });
+				waitingAt.delete(key);
 			}
 		}),
 
@@ -1152,6 +1177,7 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 			dismissed.add(key);
 			vehicleWrites.delete(key);
 			tracks.delete(key);
+			waitingAt.delete(key);
 			live.get(courseId)?.delete(vehicleId);
 			return true;
 		},
