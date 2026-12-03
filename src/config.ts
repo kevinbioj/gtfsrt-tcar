@@ -270,6 +270,16 @@ export const RELAYED_BLOCK_LOCK_MEMORY = Temporal.Duration.from({ minutes: 15 })
 export const ORIGIN_RADIUS = 0.1;
 
 /**
+ * Rayon autour du premier arrêt d'une course, en kilomètres, dans lequel un véhicule passe pour
+ * l'attendre à son terminus quand le SAE lui prête une position figée sur cette course (cf.
+ * `strayedFromOrigin`). Plus large que {@link ORIGIN_RADIUS} : le dernier relevé de la course qui
+ * arrive est pris au quai d'arrivée, qui n'est pas toujours celui du départ — au CHU Charles Nicolle,
+ * le T1 arrive à 90 m du quai d'où il repart. C'est aussi la marge au-delà du deuxième arrêt passé
+ * laquelle la position contredit le rang de départ.
+ */
+export const UNDEPARTED_RADIUS = 0.3;
+
+/**
  * Temps après son arrivée au-delà duquel une course est derrière le véhicule qui l'a assurée (cf.
  * `runIsOver`). L'arrivée est la plus tardive de la théorique et de celle qu'annoncent les trip updates :
  * une course en retard n'est pas finie à l'heure.

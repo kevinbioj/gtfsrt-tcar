@@ -44,6 +44,13 @@ export type ProducerState = {
 	 * antérieur n'y portent pas ce qu'était la course au GTFS : le module le reprend au démarrage.
 	 */
 	missedTrips: RestoredMissedTripsState;
+	/**
+	 * La date du plus récent relevé que le SAE a donné de chaque véhicule (cf. `freshestSaeRecord`).
+	 * Sans elle, le premier relevé après un redémarrage prend pour neuve l'entité figée d'une course
+	 * achevée, si la course en cours manque ce tour-là, et le véhicule recule. Absente d'un état
+	 * antérieur, elle repart vide.
+	 */
+	freshestSaeRecords: [string, number][];
 };
 
 /**
@@ -86,6 +93,7 @@ export function loadState(path: string, nowSeconds: number): ProducerState | und
 		locations?: unknown;
 		stopTimes?: unknown;
 		missedTrips?: unknown;
+		freshestSaeRecords?: unknown;
 	};
 	try {
 		parsed = JSON.parse(raw);
@@ -103,6 +111,10 @@ export function loadState(path: string, nowSeconds: number): ProducerState | und
 		locations: entriesOf(parsed.locations, isLocatedVehicle),
 		stopTimes: entriesOf(parsed.stopTimes, isRememberedRun),
 		missedTrips: missedTripsOf(parsed.missedTrips),
+		freshestSaeRecords: entriesOf(
+			parsed.freshestSaeRecords,
+			(payload): payload is number => typeof payload === "number",
+		),
 	};
 
 	const age = savedAt ? `saved ${Math.round((nowSeconds - savedAt) / 60)} min ago` : "of unknown age";

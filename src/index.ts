@@ -37,6 +37,7 @@ import {
 	STOP_TIME_RETENTION,
 	TRIP_UPDATES_INTERVAL,
 	TRIP_UPDATES_URL,
+	UNDEPARTED_RADIUS,
 	VEHICLE_MEMORY_DURATION,
 	VEHICLE_MONITORING_INTERVAL,
 	VEHICLE_MONITORING_URL,
@@ -181,9 +182,11 @@ const sourceSeenAt = new Map<string, number>();
  * 60 véhicules, 307 m de recul en médiane (jusqu'à 4,3 km) ; le bon relevé revient 20 s plus tard.
  *
  * Tenue à part de {@link sourceSeenAt}, qui mêle les dates des autres flux : seule une date du SAE
- * périme un relevé du SAE.
+ * périme un relevé du SAE. Reprise du cache d'état au démarrage (cf. `loadState`) : vide, elle laissait
+ * passer au premier relevé l'entité figée d'un véhicule dont la course en cours manquait — le
+ * 2026-12-03, au déploiement de 21:18, le 6520 est revenu de deux minutes en arrière, à Martainville.
  */
-const freshestSaeRecord = new Map<string, number>();
+const freshestSaeRecord = new Map<string, number>(restored?.freshestSaeRecords);
 /**
  * Véhicule perdu à quai qu'on a soi-même basculé sur la course suivante de sa voiture (cf.
  * `handOverAtTerminus`) → date de son dernier relevé, en secondes epoch. Ce que la source en dit
@@ -191,6 +194,18 @@ const freshestSaeRecord = new Map<string, number>();
  * seul un relevé plus récent le lui rend.
  */
 const handovers = new Map<string, number>();
+/**
+ * Véhicule → empreinte de la position figée que le SAE lui prête sur une course pas encore entamée,
+ * qu'on refuse tant qu'elle ne change pas (cf. `strayedFromOrigin`).
+ *
+ * Au terminus, le SAE ouvre la course suivante du véhicule avant d'en recevoir le moindre relevé (le
+ * SIRI-Lite la dit `IsMonitored: false`) et lui prête une position prise bien plus tôt, en route sur la
+ * course qui s'achève, qu'il réhorodate à chaque lot. Plus fraîche en date que le dernier vrai relevé,
+ * au quai, elle n'est pas écartée par {@link freshestSaeRecord} : le véhicule semble parti, puis
+ * « recule » au quai quand le SAE le retrouve. Vu le 2026-12-03 : le 5412 (T1), arrivé au CHU Charles
+ * Nicolle à 21:06, montré à Belges, 2,2 km plus loin sur sa course suivante, de 21:07 à 21:13.
+ */
+const undepartedSnapshots = new Map<string, string>();
 const vehicleOccupancyStatuses = useVehicleOccupancyStatuses();
 const vehicleFleet = await useVehicleFleet(VEHICLES_URL, VEHICLES_INTERVAL);
 
@@ -570,6 +585,8 @@ async function poll() {
 	for (const vehicleId of announcedRuns.keys()) if (!registry.has(vehicleId)) announcedRuns.delete(vehicleId);
 	for (const vehicleId of blockChanges.keys()) if (!registry.has(vehicleId)) blockChanges.delete(vehicleId);
 	for (const vehicleId of handovers.keys()) if (!registry.has(vehicleId)) handovers.delete(vehicleId);
+	for (const vehicleId of undepartedSnapshots.keys())
+		if (!registry.has(vehicleId)) undepartedSnapshots.delete(vehicleId);
 	for (const [vehicleId, seenAt] of sourceSeenAt)
 		if (nowSeconds - seenAt > VEHICLE_MEMORY_DURATION) sourceSeenAt.delete(vehicleId);
 	for (const [vehicleId, recordedAt] of freshestSaeRecord)
@@ -598,6 +615,7 @@ async function poll() {
 	let regressions = 0;
 	let awaitingHandover = 0;
 	let outdatedRecords = 0;
+	let undeparted = 0;
 	/** Les véhicules dont la course vient d'être confirmée par la source, ce relevé-ci. */
 	const confirmed = new Set<string>();
 
@@ -698,6 +716,27 @@ async function poll() {
 		if (run === undefined) unresolvedTrips += 1;
 		const tripId = run?.tripId ?? vehicle.trip.tripId;
 
+		// Une course que la source dit au rang de départ n'a pas dépassé son deuxième arrêt. Si le
+		// véhicule l'attendait déjà au terminus, la position qui l'en éloigne est celle, figée, que le SAE
+		// prête à une course qu'il ne suit pas encore (cf. `undepartedSnapshots`) : on prend la course,
+		// mais le véhicule reste à quai, là où on l'avait laissé. Une position qui change, elle, vient
+		// d'un vrai relevé, et passe.
+		let observedPosition = reading.position;
+		const lastPublished = registry.entity(vehicleId)?.position;
+		if (
+			reading.source === "cityway" &&
+			lastPublished &&
+			strayedFromOrigin(tripId, vehicle.currentStopSequence, reading.position, lastPublished)
+		) {
+			const signature = `${reading.position.latitude},${reading.position.longitude},${reading.position.bearing}`;
+			const snapshot = undepartedSnapshots.get(vehicleId);
+			if (snapshot === undefined || snapshot === signature) {
+				undepartedSnapshots.set(vehicleId, signature);
+				observedPosition = lastPublished;
+				undeparted += 1;
+			} else undepartedSnapshots.delete(vehicleId);
+		} else undepartedSnapshots.delete(vehicleId);
+
 		// Le départ de la course. Tant qu'il n'est pas passé, l'immobilité du véhicule s'explique
 		// d'elle-même — il patiente à son terminus — et aucune des durées ne court contre lui : ni le gel
 		// du suivi, ni la sortie du feed, ni l'oubli (cf. `awaitsDeparture`).
@@ -710,7 +749,7 @@ async function poll() {
 		const movement = movementTracker.observe(
 			vehicleId,
 			reading.source,
-			reading.position,
+			observedPosition,
 			reading.timestamp,
 			nowSeconds,
 			awaitingDeparture,
@@ -1084,12 +1123,13 @@ async function poll() {
 			locations: vehicleLocator.snapshot(),
 			stopTimes: stopTimeMemory.snapshot(),
 			missedTrips: missedTrips.snapshot(),
+			freshestSaeRecords: [...freshestSaeRecord],
 		},
 		nowSeconds,
 	);
 
 	console.log(
-		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyOnly.length} known only to it, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${outdatedRecords} older than already seen, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${changingBlock} awaiting a block change, ${finishedRuns} on a finished trip, ${regressions} back on a previous trip, ${handedOver} handed over at a terminus, ${awaitingHandover} silent since their handover, ${dropped} trips dropped, ${unlocated} unlocated, ${forgotten} forgotten).`,
+		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyOnly.length} known only to it, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${outdatedRecords} older than already seen, ${undeparted} held at their origin, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${changingBlock} awaiting a block change, ${finishedRuns} on a finished trip, ${regressions} back on a previous trip, ${handedOver} handed over at a terminus, ${awaitingHandover} silent since their handover, ${dropped} trips dropped, ${unlocated} unlocated, ${forgotten} forgotten).`,
 	);
 }
 
@@ -1112,6 +1152,32 @@ function isAtOrigin(tripId: string, position: GtfsRealtime.transit_realtime.IPos
 	const origin = staticGtfs.data.tripStopSequences.get(tripId)?.[0]?.stopId;
 	const coordinates = origin === undefined ? undefined : staticGtfs.data.stopCoordinates.get(origin);
 	return coordinates !== undefined && haversine(position, coordinates) <= ORIGIN_RADIUS;
+}
+
+/**
+ * Vrai si le relevé place au-delà du deuxième arrêt de la course, de plus de {@link UNDEPARTED_RADIUS},
+ * un véhicule qu'il dit encore à son premier arrêt (`currentStopSequence`) et qu'on avait laissé à ce
+ * terminus (`lastPosition`, à {@link UNDEPARTED_RADIUS} près). Le relevé se contredit : la position est
+ * celle, figée, que le SAE prête à une course qu'il ne suit pas encore (cf. `undepartedSnapshots`).
+ *
+ * Faux pour un véhicule qui n'attendait pas au terminus — il y vient du dépôt, d'où que ce soit — et
+ * pour une course dont on ignore les deux premiers arrêts ou leurs coordonnées.
+ */
+function strayedFromOrigin(
+	tripId: string,
+	currentStopSequence: number | null | undefined,
+	position: GtfsRealtime.transit_realtime.IPosition,
+	lastPosition: GtfsRealtime.transit_realtime.IPosition,
+): boolean {
+	const [origin, second] = staticGtfs.data.tripStopSequences.get(tripId) ?? [];
+	if (origin === undefined || second === undefined || currentStopSequence !== origin.stopSequence) return false;
+
+	const originAt = staticGtfs.data.stopCoordinates.get(origin.stopId);
+	const secondAt = staticGtfs.data.stopCoordinates.get(second.stopId);
+	if (originAt === undefined || secondAt === undefined) return false;
+	if (haversine(lastPosition, originAt) > UNDEPARTED_RADIUS) return false;
+
+	return haversine(position, originAt) > haversine(secondAt, originAt) + UNDEPARTED_RADIUS;
 }
 
 /**
