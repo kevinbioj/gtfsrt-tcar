@@ -549,11 +549,6 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 	 * de sa position et celui du relevé : c'est de là qu'on date les arrêts qu'il franchit au relevé suivant.
 	 */
 	const tracks = new Map<string, { sequence: number; stopped: boolean; at: number; seenAt: number }>();
-	/**
-	 * « course|véhicule » → le quai où il attend le départ, avant qu'on l'inscrive sur la course : c'est
-	 * le premier où on l'a situé, et non celui vers lequel il roule quand on l'inscrit.
-	 */
-	const waitingAt = new Map<string, string>();
 	/** Course → ce qui est écrit de son constat de non-honneur, pour ne réécrire que ce qui change. */
 	const missWrites = new Map<number, string>();
 
@@ -717,7 +712,7 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 		activeDates = dates;
 
 		const keeps = (uid: number) => active.has(uid);
-		for (const map of [vehicleWrites, tracks, waitingAt]) {
+		for (const map of [vehicleWrites, tracks]) {
 			for (const key of map.keys()) if (!keeps(Number(key.split("|")[0]))) map.delete(key);
 		}
 		for (const map of [realtimeWrites, live, missWrites]) {
@@ -1029,10 +1024,7 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 					observation.stopSequence !== null && first !== undefined
 						? observation.stopSequence > first
 						: nowSeconds >= departsAt;
-				if (!leftTerminus) {
-					if (stopId !== null) waitingAt.set(key, stopId);
-					continue;
-				}
+				if (!leftTerminus) continue;
 
 				// Revu après plus d'une fenêtre d'absence, il repart d'une nouvelle présence : c'est ce qui
 				// départage, pendant une relève, celui qui arrive de celui qui reste en rade.
@@ -1051,13 +1043,15 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 					!(written.at < departsAt && nowSeconds >= departsAt)
 				)
 					continue;
-				// Le premier quai n'est retenu qu'à la première écriture : celui où il attendait, s'il attendait.
-				const firstStopId = waitingAt.get(key) ?? stopId;
+				// Le premier quai n'est retenu qu'à la première écriture, et c'est l'arrêt de référence de ce
+				// relevé (cf. referenceStopOf) : l'heure affichée est celle de cette première détection. Un métro
+				// figé par le SAE à Boulingrin et retrouvé à Gare-Rue Verte y est vu pour la première fois, pas
+				// à Boulingrin — sauf à se mettre à jour avant d'atteindre Beauvoisine.
+				const firstStopId = referenceStopOf(gtfs, observation);
 				statements.upsertVehicle.run(uid, vehicleId, nowSeconds, firstStopId, stopId);
 				if (firstStopId !== null && firstStopId !== stopId) recordStop(gtfs, firstStopId);
 				if (stopId !== null && stopId !== written?.stopId) recordStop(gtfs, stopId);
 				vehicleWrites.set(key, { at: nowSeconds, stopId });
-				waitingAt.delete(key);
 			}
 		}),
 
@@ -1177,7 +1171,6 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 			dismissed.add(key);
 			vehicleWrites.delete(key);
 			tracks.delete(key);
-			waitingAt.delete(key);
 			live.get(courseId)?.delete(vehicleId);
 			return true;
 		},
@@ -1281,6 +1274,19 @@ export type VehicleObservation = {
 	/** L'instant de sa position, en secondes epoch ; `null` : celui du relevé. */
 	timestamp: number | null;
 };
+
+/**
+ * L'arrêt de référence d'un relevé : celui où le véhicule est arrêté (`STOPPED_AT`), sinon celui qui
+ * précède, dans la course, l'arrêt vers lequel il roule — le dernier qu'il a laissé derrière lui. Faute de
+ * rang dans la course (arrêt de substitution) ou d'arrêt qui précède, le quai où on le situe.
+ */
+function referenceStopOf(gtfs: StaticGtfs, observation: VehicleObservation): string | null {
+	const { stopId, stopSequence, stoppedAt } = observation;
+	if (stoppedAt || stopSequence === null) return stopId;
+	const stops = gtfs.tripStopSequences.get(observation.run.tripId);
+	const index = stops?.findIndex((stop) => stop.stopSequence === stopSequence) ?? -1;
+	return index > 0 ? (stops?.[index - 1]?.stopId ?? stopId) : stopId;
+}
 
 function lineOf(row: LineRow): HistoryLine {
 	return {
