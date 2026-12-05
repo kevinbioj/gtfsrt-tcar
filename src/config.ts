@@ -240,6 +240,18 @@ export const VEHICLE_MEMORY_DURATION = Temporal.Duration.from({ minutes: 90 }).t
 export const BLOCK_CHANGE_CONFIRMATION = Temporal.Duration.from({ minutes: 5 }).total("seconds");
 
 /**
+ * Durée pendant laquelle la source doit tenir, une fois le véhicule parti du terminus, le changement de
+ * voiture qu'elle lui annonçait à quai, avant qu'on l'y croie (cf. {@link ORIGIN_RADIUS}). Le SAE ne
+ * remet le véhicule sur sa voiture qu'un moment après le départ : mesuré le 2026-12-05 de 17:37 à 19:07,
+ * les rames qu'il donnait à quai B de Boulingrin au départ suivant du quai C, celui d'une autre voiture,
+ * en sortaient encore avec, et n'en étaient remises sur la leur que 40 à 60 s plus tard (7 rames sur 7,
+ * chacune arrivée en retard) ; le 722 de la 03, 30 s après. Les croire au départ les publiait cinq à six
+ * minutes sur la course d'un autre véhicule (cf. {@link BLOCK_CHANGE_CONFIRMATION}), soit 47 min en
+ * 1 h 30. Une vraie permutation, elle, tient : elle ne passe qu'avec ce délai.
+ */
+export const DEPARTURE_CONFIRMATION = Temporal.Duration.from({ minutes: 2 }).total("seconds");
+
+/**
  * Durée pendant laquelle un réseau relayé doit annoncer un véhicule sans interruption sur une autre
  * voiture (`block_id`) que la sienne, avant qu'on l'y croie (cf. `useRelayedBlockLocks`).
  */
@@ -255,9 +267,10 @@ export const RELAYED_BLOCK_LOCK_MEMORY = Temporal.Duration.from({ minutes: 15 })
 /**
  * Rayon du premier arrêt de la course annoncée, en kilomètres, qui dit si un véhicule est à son
  * terminus de départ. Un changement de voiture que la source annonce au véhicule tant qu'il y est, et
- * qu'elle lui maintient sans interruption jusqu'à ce qu'il en sorte, se croit dès sa sortie, sans
- * attendre {@link BLOCK_CHANGE_CONFIRMATION}. L'annonce faite à quai ne suffit pas : le SAE peut
- * encore se raviser tant que le bus patiente, seul le départ physique tranche.
+ * qu'elle lui maintient sans interruption jusqu'à ce qu'il en sorte, se croit peu après sa sortie
+ * (cf. {@link DEPARTURE_CONFIRMATION}), sans attendre {@link BLOCK_CHANGE_CONFIRMATION}. L'annonce faite
+ * à quai ne suffit pas : le SAE peut encore se raviser tant que le bus patiente, seul le départ physique
+ * tranche — et encore, le SAE ne se reprend parfois qu'une fois le véhicule parti.
  *
  * Au terminus de départ, c'est la régulation qui parle : deux bus s'y retrouvent, l'un en retard, et
  * celui qui est prêt part sur le départ le plus ancien. Le SAE l'annonce juste, au départ même — le
