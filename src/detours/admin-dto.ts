@@ -602,3 +602,73 @@ export type TimelineDto = {
 	/** Ses courses, et celles de ses voitures sur d'autres lignes, par départ. */
 	courses: TimelineCourseDto[];
 };
+
+/** Un véhicule vu dans une journée d'exploitation de la timeline des véhicules. */
+export type VehicleDayDto = {
+	/** « TCAR:6232 ». */
+	vehicleId: string;
+	/** Le réseau, « TCAR », et le numéro de parc, « 6232 ». */
+	network: string;
+	number: string;
+	/** Première et dernière position inscrites, en secondes epoch. */
+	firstAt: number;
+	lastAt: number;
+	/** Le nombre de positions inscrites. */
+	positions: number;
+	/** Les lignes sur lesquelles on l'a publié, dans l'ordre du réseau. */
+	routeIds: string[];
+};
+
+/** Une journée d'exploitation de la timeline des véhicules. */
+export type VehicleTimelineDayDto = {
+	/** La journée, « AAAA-MM-JJ » : elle commence à 4 h. */
+	date: string;
+	now: number;
+	/** Les journées inscrites, de la plus ancienne à la plus récente. */
+	dates: string[];
+	vehicles: VehicleDayDto[];
+	/** Les lignes dont parlent les véhicules. */
+	lines: LineDto[];
+};
+
+/**
+ * Une position publiée d'un véhicule, et ce qu'on publiait alors de lui. Un véhicule publié sans course
+ * (haut-le-pied, ligne sans temps réel) n'a ni ligne ni course.
+ */
+export type VehiclePointDto = {
+	/** Le relevé et l'instant de la position selon la source, en secondes epoch. */
+	recordedAt: number;
+	positionAt: number | null;
+	latitude: number;
+	longitude: number;
+	bearing: number | null;
+	/** La girouette publiée. */
+	label: string | null;
+	routeId: string | null;
+	directionId: number | null;
+	tripId: string | null;
+	/** La voiture, sans le préfixe du réseau (« 0107 »). */
+	block: string | null;
+	stopId: string | null;
+	stopSequence: number | null;
+	/** VehicleStopStatus : 0 approche, 1 à quai, 2 en route. */
+	stopStatus: number | null;
+	referenceStopId: string | null;
+	/** L'horaire théorique de l'arrêt de référence, en secondes epoch. */
+	scheduledAt: number | null;
+	/** L'écart publié, en secondes : positif en retard, négatif en avance. */
+	delay: number | null;
+};
+
+/** Le parcours d'un véhicule sur une journée d'exploitation. */
+export type VehicleTrackDto = {
+	date: string;
+	now: number;
+	vehicle: VehicleDayDto;
+	points: VehiclePointDto[];
+	lines: LineDto[];
+	/** stopId → nom de l'arrêt. */
+	stops: Record<string, string>;
+	/** tripId → destination de la course. */
+	headsigns: Record<string, string>;
+};

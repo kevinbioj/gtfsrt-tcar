@@ -8,6 +8,7 @@ import { ModificationsPage, type ModificationTab, TABS } from "@/pages/modificat
 import { StopEditorPage } from "@/pages/stops/stop-editor-page";
 import { StopsPage } from "@/pages/stops/stops-page";
 import { TimelinePage, ZOOMS } from "@/pages/timeline/timeline-page";
+import { VehicleTimelinePage } from "@/pages/vehicles/vehicle-timeline-page";
 
 const rootRoute = createRootRoute({ component: AppShell });
 
@@ -185,6 +186,32 @@ export const timelineRoute = createRoute({
 	component: TimelinePage,
 });
 
+export const vehicleTimelineRoute = createRoute({
+	getParentRoute: () => rootRoute,
+	path: "/vehicles",
+	validateSearch: (
+		search: Record<string, unknown>,
+	): {
+		/** La journée d'exploitation, « AAAA-MM-JJ » ; celle en cours par défaut. */
+		date?: string;
+		/** Le véhicule ouvert, « TCAR:6232 ». */
+		vehicle?: string;
+		/** Le tronçon du parcours ouvert, par l'instant de sa première position. */
+		segment?: number;
+		/** La position pointée sur la carte, par l'instant de son relevé. */
+		at?: number;
+		q?: string;
+	} =>
+		defined({
+			date: typeof search.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(search.date) ? search.date : undefined,
+			vehicle: text(search.vehicle),
+			segment: integer(search.segment),
+			at: integer(search.at),
+			q: text(search.q),
+		}),
+	component: VehicleTimelinePage,
+});
+
 /** Une échelle de la frise qui existe, et qui n'est pas celle par défaut. */
 const zoomOf = (zoom: number | undefined) =>
 	zoom !== undefined && zoom !== 1 && zoom < ZOOMS.length ? zoom : undefined;
@@ -200,6 +227,7 @@ const routeTree = rootRoute.addChildren([
 	stopRoute,
 	missedTripsRoute,
 	timelineRoute,
+	vehicleTimelineRoute,
 ]);
 
 /** La racine de l'interface telle que le navigateur la voit — « /gtfs-rt/tcar/admin » derrière le proxy. */

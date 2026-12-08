@@ -1,7 +1,7 @@
 import type { FeedClock } from "@dto";
 import { Link, Outlet } from "@tanstack/react-router";
 import { cn } from "cn";
-import { BusFrontIcon, ChartGanttIcon, MapPinnedIcon, RouteIcon, TriangleAlertIcon } from "lucide-react";
+import { BusFrontIcon, ChartGanttIcon, MapPinnedIcon, RouteIcon, TriangleAlertIcon, WaypointsIcon } from "lucide-react";
 
 import transdevLogo from "@/assets/transdev.png";
 import { formatClock, formatDate } from "@/lib/format";
@@ -13,6 +13,7 @@ const NAV = [
 	{ to: "/stops", label: "Arrêts provisoires", icon: MapPinnedIcon, count: "provisionalStops" },
 	{ to: "/missed-trips", label: "Courses supp.", icon: BusFrontIcon, count: "missedTrips" },
 	{ to: "/timeline", label: "Timeline voitures", icon: ChartGanttIcon, count: null },
+	{ to: "/vehicles", label: "Timeline véhicules", icon: WaypointsIcon, count: null },
 ] as const;
 
 /** Un flux et l'heure à laquelle il a été réassemblé pour la dernière fois. */

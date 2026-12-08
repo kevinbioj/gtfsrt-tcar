@@ -20,6 +20,8 @@ import type {
 	StatusDto,
 	StopReferencesDto,
 	TimelineDto,
+	VehicleTimelineDayDto,
+	VehicleTrackDto,
 } from "@dto";
 import { keepPreviousData, queryOptions, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -46,6 +48,8 @@ export const keys = {
 		["missed-trips", "departures", routeId, directionId] as const,
 	timeline: (date: string | null, routeId: string | null) => ["timeline", date ?? "", routeId ?? ""] as const,
 	course: (courseId: number) => ["timeline", "course", courseId] as const,
+	vehicleDay: (date: string | null) => ["vehicle-timeline", date ?? ""] as const,
+	vehicleTrack: (vehicleId: string, date: string | null) => ["vehicle-timeline", date ?? "", vehicleId] as const,
 };
 
 export function useStatus() {
@@ -192,6 +196,30 @@ export function useCourseDetail(courseId: number | null, live: boolean) {
 		queryFn: () => api<CourseDetailDto>(`/timeline/courses/${courseId}`),
 		enabled: courseId !== null,
 		refetchInterval: live ? 30_000 : false,
+		retry: false,
+	});
+}
+
+/** Les véhicules publiés dans une journée d'exploitation ; la journée en cours se relit toute seule. */
+export function useVehicleDay(date: string | null, live: boolean) {
+	return useQuery({
+		queryKey: keys.vehicleDay(date),
+		queryFn: () => api<VehicleTimelineDayDto>(`/vehicle-timeline${date === null ? "" : `?date=${date}`}`),
+		refetchInterval: live ? 30_000 : false,
+		placeholderData: keepPreviousData,
+	});
+}
+
+/** Le parcours d'un véhicule sur une journée d'exploitation, position par position. */
+export function useVehicleTrack(vehicleId: string | null, date: string | null, live: boolean) {
+	return useQuery({
+		queryKey: keys.vehicleTrack(vehicleId ?? "", date),
+		queryFn: () =>
+			api<VehicleTrackDto>(
+				`/vehicle-timeline/vehicles/${encodeURIComponent(vehicleId ?? "")}${date === null ? "" : `?date=${date}`}`,
+			),
+		enabled: vehicleId !== null,
+		refetchInterval: live ? 15_000 : false,
 		retry: false,
 	});
 }

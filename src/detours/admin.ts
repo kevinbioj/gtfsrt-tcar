@@ -21,6 +21,7 @@ import {
 } from "../gtfs-rt/use-service-alerts.js";
 import type { HistoryCourse, HistoryLine, ServiceHistory } from "../gtfs-rt/use-service-history.js";
 import { courseKey, normalizeStopName, type RoutePattern, type StaticGtfs } from "../gtfs-rt/use-static-gtfs.js";
+import { dayOf, type TimelineVehicle, type VehicleTimeline } from "../gtfs-rt/use-vehicle-timeline.js";
 import type { RoadGraph, RoadGraphHandle } from "../routing/road-graph.js";
 import { routeOnRoad } from "../routing/route-on-road.js";
 import { encodePolyline } from "../utils/encode-polyline.js";
@@ -52,6 +53,10 @@ import type {
 	TimelineDto,
 	TimelineLineDto,
 	TripSetDto,
+	VehicleDayDto,
+	VehiclePointDto,
+	VehicleTimelineDayDto,
+	VehicleTrackDto,
 } from "./admin-dto.js";
 import { deduceBounds, overlappingSegments, removesStops, type SegmentBounds } from "./bounds.js";
 import { countSelectableTrips } from "./build-entities.js";
@@ -145,6 +150,8 @@ export type AdminDependencies = {
 	missedTrips: MissedTrips;
 	/** L'historique des voitures, journée par journée (cf. `useServiceHistory`). */
 	history: ServiceHistory;
+	/** Chaque position publiée de chaque véhicule (cf. `useVehicleTimeline`). */
+	vehicleTimeline: VehicleTimeline;
 	/** Relève les trip updates sans attendre la ronde : un rétablissement s'y voit aussitôt. */
 	refreshTripUpdates: () => void;
 };
@@ -539,6 +546,107 @@ export function adminRoutes(deps: AdminDependencies): Hono {
 		const suffix = only === null ? "" : `-${only.split(":").at(-1)}`;
 		return csvFile(c, `voitures-${date}${suffix}.csv`, TIMELINE_CSV_HEADER, rows);
 	});
+
+	/**
+	 * Une journée d'exploitation de la timeline des véhicules : les véhicules publiés, de quand à quand, et
+	 * sur quelles lignes. `date` (« AAAA-MM-JJ ») vaut la journée en cours par défaut — elle commence à 4 h.
+	 */
+	admin.get("/api/vehicle-timeline", (c) => {
+		const requested = c.req.query("date");
+		if (requested !== undefined && !DATE_PATTERN.test(requested))
+			return c.json({ code: 400, message: "Date « AAAA-MM-JJ » attendue." }, 400);
+
+		const now = nowSeconds();
+		const date = requested ?? dayOf(now);
+		const vehicles = deps.vehicleTimeline
+			.vehicles(date)
+			.map((vehicle) => vehicleDayOf(deps.gtfs.data, vehicle))
+			.sort(compareVehicles);
+		const routeIds = new Set(vehicles.flatMap((vehicle) => vehicle.routeIds));
+		return c.json({
+			date,
+			now,
+			dates: deps.vehicleTimeline.days(),
+			vehicles,
+			lines: [...routeIds].map((routeId) => lineOf(deps.gtfs.data, routeId)),
+		} satisfies VehicleTimelineDayDto);
+	});
+
+	/** Le parcours d'un véhicule (« TCAR:6232 ») sur une journée d'exploitation, position par position. */
+	admin.get("/api/vehicle-timeline/vehicles/:vehicleId", (c) => {
+		const track = vehicleTrack(c);
+		if ("code" in track) return c.json(track, track.code);
+		return c.json(track);
+	});
+
+	/** Le même parcours en CSV, une position par ligne, heures locales. */
+	admin.get("/api/vehicle-timeline/vehicles/:vehicleId/export", (c) => {
+		const track = vehicleTrack(c);
+		if ("code" in track) return c.json(track, track.code);
+
+		const lines = new Map(track.lines.map((line) => [line.routeId, line.line]));
+		const rows = track.points.map((point) => [
+			localClock(point.recordedAt),
+			point.positionAt === null ? "" : localClock(point.positionAt),
+			point.latitude.toFixed(6),
+			point.longitude.toFixed(6),
+			point.routeId === null ? "" : (lines.get(point.routeId) ?? point.routeId),
+			point.directionId === null ? "" : String(point.directionId),
+			point.tripId?.split(":").at(-1) ?? "",
+			point.tripId === null ? (point.label ?? "") : (track.headsigns[point.tripId] ?? ""),
+			point.block ?? "",
+			point.stopId === null ? "" : (track.stops[point.stopId] ?? point.stopId),
+			point.stopStatus === null ? "" : (STOP_STATUS_LABELS[point.stopStatus] ?? ""),
+			point.referenceStopId === null ? "" : (track.stops[point.referenceStopId] ?? point.referenceStopId),
+			point.scheduledAt === null ? "" : localClock(point.scheduledAt),
+			point.delay === null ? "" : String(point.delay),
+		]);
+		return csvFile(
+			c,
+			`vehicule-${track.vehicle.network}-${track.vehicle.number}-${track.date}.csv`,
+			VEHICLE_TRACK_CSV_HEADER,
+			rows,
+		);
+	});
+
+	/** Le parcours que désignent `:vehicleId` et `date`, ou l'erreur à rendre. */
+	const vehicleTrack = (c: Context): VehicleTrackDto | { code: 400 | 404; message: string } => {
+		const requested = c.req.query("date");
+		if (requested !== undefined && !DATE_PATTERN.test(requested))
+			return { code: 400, message: "Date « AAAA-MM-JJ » attendue." };
+
+		const now = nowSeconds();
+		const date = requested ?? dayOf(now);
+		const vehicleId = c.req.param("vehicleId") ?? "";
+		const summary = deps.vehicleTimeline.vehicles(date).find((vehicle) => vehicle.vehicleId === vehicleId);
+		const points = summary === undefined ? undefined : deps.vehicleTimeline.track(vehicleId, date);
+		if (summary === undefined || points === undefined)
+			return { code: 404, message: `Le véhicule ${vehicleId} n'a pas été publié ce jour-là.` };
+
+		const gtfs = deps.gtfs.data;
+		const stops: Record<string, string> = {};
+		const headsigns: Record<string, string> = {};
+		const routeIds = new Set<string>();
+		const dtos = points.map(({ blockId, serviceDate: _, ...point }): VehiclePointDto => {
+			for (const stopId of [point.stopId, point.referenceStopId])
+				if (stopId !== null && !(stopId in stops)) stops[stopId] = gtfs.stopNames.get(stopId) ?? stopId;
+			if (point.tripId !== null && !(point.tripId in headsigns)) {
+				const headsign = gtfs.trips.get(point.tripId)?.headsign;
+				if (headsign) headsigns[point.tripId] = headsign;
+			}
+			if (point.routeId !== null) routeIds.add(point.routeId);
+			return { ...point, block: blockId === null ? null : blockId.slice(blockId.indexOf(":") + 1) };
+		});
+		return {
+			date,
+			now,
+			vehicle: vehicleDayOf(gtfs, summary),
+			points: dtos,
+			lines: [...routeIds].map((routeId) => lineOf(gtfs, routeId)),
+			stops,
+			headsigns,
+		};
+	};
 
 	/**
 	 * Retire un véhicule d'une course de l'historique : une affectation fausse, que le SAE a soufflée.
@@ -3042,4 +3150,39 @@ function readCoordinates(latitude: unknown, longitude: unknown) {
 	if (latitude < LATITUDE_RANGE[0] || latitude > LATITUDE_RANGE[1]) return undefined;
 	if (longitude < LONGITUDE_RANGE[0] || longitude > LONGITUDE_RANGE[1]) return undefined;
 	return { latitude, longitude };
+}
+
+/** VehicleStopStatus, tel qu'il se lit. */
+const STOP_STATUS_LABELS: Record<number, string> = { 0: "approche", 1: "à quai", 2: "en route vers" };
+
+const VEHICLE_TRACK_CSV_HEADER = [
+	"Relevé",
+	"Position",
+	"Latitude",
+	"Longitude",
+	"Ligne",
+	"Sens",
+	"Course",
+	"Destination",
+	"Voiture",
+	"Arrêt",
+	"Statut",
+	"Arrêt de référence",
+	"Horaire théorique",
+	"Écart (s)",
+];
+
+function vehicleDayOf(gtfs: StaticGtfs, vehicle: TimelineVehicle): VehicleDayDto {
+	const separator = vehicle.vehicleId.indexOf(":");
+	return {
+		...vehicle,
+		network: separator < 0 ? "" : vehicle.vehicleId.slice(0, separator),
+		number: vehicle.vehicleId.slice(separator + 1),
+		routeIds: [...vehicle.routeIds].sort((a, b) => compareLines(gtfs, a, b)),
+	};
+}
+
+/** Par réseau, puis par numéro de parc — les nombres comparés comme tels. */
+function compareVehicles(a: VehicleDayDto, b: VehicleDayDto): number {
+	return a.network.localeCompare(b.network) || a.number.localeCompare(b.number, "fr", { numeric: true });
 }

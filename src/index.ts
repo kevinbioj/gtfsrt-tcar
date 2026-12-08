@@ -45,10 +45,12 @@ import {
 	VEHICLE_POSITIONS_INTERVAL,
 	VEHICLE_POSITIONS_URL,
 	VEHICLE_STALENESS,
+	VEHICLE_TIMELINE_DB_PATH,
 	VEHICLES_INTERVAL,
 	VEHICLES_URL,
 	VERIFICATION_FEED_URL,
 	VERIFICATION_STALENESS,
+	VOITURE_CREW_MEMORY,
 } from "./config.js";
 import { adminRoutes } from "./detours/admin.js";
 import { buildDetourEntities } from "./detours/build-entities.js";
@@ -101,6 +103,7 @@ import { useVehicleFleet } from "./gtfs-rt/use-vehicle-fleet.js";
 import { useVehicleLocator, type VehicleLocation } from "./gtfs-rt/use-vehicle-locator.js";
 import { useVehicleMonitoring } from "./gtfs-rt/use-vehicle-monitoring.js";
 import { awaitsDeparture, useVehicleRegistry } from "./gtfs-rt/use-vehicle-registry.js";
+import { type TimelineRecord, useVehicleTimeline } from "./gtfs-rt/use-vehicle-timeline.js";
 import { useVerificationFeed, type VerifiedVehicle } from "./gtfs-rt/use-verification-feed.js";
 import { isDepotDestination, verifyVehicle } from "./gtfs-rt/verify-vehicle.js";
 import { useRoadGraph } from "./routing/road-graph.js";
@@ -178,6 +181,12 @@ const blockChanges = new Map<
  */
 const lastRuns = new Map<string, ServiceRun>();
 /**
+ * Voiture (cf. `voitureOf`) → véhicule → dernière fois qu'on l'y a vu publié, en secondes epoch, depuis
+ * moins de {@link VOITURE_CREW_MEMORY}. C'est ce qui dit si une voiture roule, et si celle qu'un bus
+ * quitte est reprise par un autre (cf. `hasCrew`).
+ */
+const voitureCrews = new Map<string, Map<string, number>>();
+/**
  * Véhicule → date la plus récente à laquelle une source l'a relevé, en secondes epoch : c'est son
  * silence qui dit qu'elle l'a perdu (cf. {@link HANDOVER_SILENCE}). La plus récente jamais vue, et non
  * celle du relevé en cours : le SAE ressort par moments de vieux relevés.
@@ -252,6 +261,9 @@ const missedTrips = useMissedTrips(staticGtfs, restored?.missedTrips);
 // avant même le premier relevé.
 const serviceHistory = useServiceHistory(HISTORY_DB_PATH, staticGtfs);
 serviceHistory.plan(Math.floor(Date.now() / 1000));
+// La timeline des véhicules : chaque position publiée, et ce qu'on publiait alors du véhicule (cf.
+// `useVehicleTimeline`).
+const vehicleTimeline = useVehicleTimeline(VEHICLE_TIMELINE_DB_PATH);
 // Sa présence est constatée ici, ses octets ne seront lus qu'au premier accrochage.
 const roadGraph = useRoadGraph(ROAD_GRAPH_PATH);
 // Rien qu'une affaire d'affichage : on ne l'attend pas, l'interface s'en passe le temps qu'il arrive.
@@ -322,6 +334,7 @@ if (ADMIN_USERNAME && ADMIN_PASSWORD) {
 			},
 			missedTrips,
 			history: serviceHistory,
+			vehicleTimeline,
 			refreshTripUpdates: () => void refreshTripUpdates(),
 		}),
 	);
@@ -602,6 +615,7 @@ async function poll() {
 		if (nowSeconds - seenAt > VEHICLE_MEMORY_DURATION) sourceSeenAt.delete(vehicleId);
 	for (const [vehicleId, recordedAt] of freshestSaeRecord)
 		if (nowSeconds - recordedAt > VEHICLE_MEMORY_DURATION) freshestSaeRecord.delete(vehicleId);
+	recordCrews(nowSeconds);
 
 	// Journées de service auxquelles une course annoncée peut appartenir, calculées une fois pour tout
 	// le relevé : le calendrier ne change pas d'un véhicule à l'autre.
@@ -622,6 +636,7 @@ async function poll() {
 	let heldByLock = 0;
 	let heldByOther = 0;
 	let changingBlock = 0;
+	let unmannedVoitureClaims = 0;
 	let finishedRuns = 0;
 	let regressions = 0;
 	let awaitingHandover = 0;
@@ -984,10 +999,20 @@ async function poll() {
 				const departed = departedAt !== undefined && nowSeconds - departedAt >= DEPARTURE_CONFIRMATION;
 				blockChanges.set(vehicleId, { voiture: claimedVoiture, since, seenAtOrigin, departedAt });
 
-				if (atOrigin || (!departed && nowSeconds - since < BLOCK_CHANGE_CONFIRMATION)) {
+				// Une permutation a besoin d'une contrepartie : la voiture annoncée avait un bus, ou celle que
+				// le véhicule quitte en a retrouvé un. Sans l'une ni l'autre, la voiture annoncée ne roule pas,
+				// et le SAE donne au bus en retard le départ voisin de celle-ci, au même terminus : il l'y
+				// laisse 5 à 15 minutes, puis le rend à sa voiture (cf. {@link VOITURE_CREW_MEMORY}). Le
+				// changement attend donc que la voiture quittée soit reprise par un autre, ou que sa course
+				// soit finie et ne le lie plus. L'annonce reste comptée d'ici là : une relève qui se confirme
+				// passe aussitôt.
+				const uncovered = !hasCrew(claimedVoiture) && !hasCrew(currentVoiture, vehicleId);
+
+				if (uncovered || atOrigin || (!departed && nowSeconds - since < BLOCK_CHANGE_CONFIRMATION)) {
 					changingBlock += 1;
+					if (uncovered) unmannedVoitureClaims += 1;
 					console.warn(
-						`\t✘ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} — voiture ${currentVoiture} → ${claimedVoiture} (course ${tripId}) annoncée depuis ${Math.round((nowSeconds - since) / 60)} min${atOrigin ? ", à quai au terminus" : departedAt !== undefined ? `, tenue depuis le départ il y a ${nowSeconds - departedAt} s` : ""}.`,
+						`\t✘ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} — voiture ${currentVoiture} → ${claimedVoiture} (course ${tripId}) annoncée depuis ${Math.round((nowSeconds - since) / 60)} min${atOrigin ? ", à quai au terminus" : departedAt !== undefined ? `, tenue depuis le départ il y a ${nowSeconds - departedAt} s` : ""}${uncovered ? ", vers une voiture qui ne roule pas, sans relève de la sienne" : ""}.`,
 					);
 
 					if (
@@ -1163,20 +1188,38 @@ async function poll() {
 	// réalisé la course, pas celui que la source lui prête. Les réseaux relayés s'y ajoutent tels qu'on
 	// les publie ; leur flux ne nomme pas la journée de service, on la déduit comme pour TCAR (cf.
 	// `resolveServiceRun`).
+	const publishedRuns = [
+		...[...registry.publishable(nowSeconds).values()].map((position) => {
+			const { trip } = position;
+			const run = trip?.tripId && trip.startDate ? { tripId: trip.tripId, date: trip.startDate } : undefined;
+			return { position, run };
+		}),
+		...[...relayedNetworks.vehiclePositions(nowSeconds).values()].map((position) => {
+			const tripId = position.trip?.tripId;
+			const run = tripId ? resolveServiceRun(staticGtfs.data, candidateDays, tripId, nowSeconds) : undefined;
+			return { position, run };
+		}),
+	];
 	serviceHistory.observeVehicles(
-		[
-			...[...registry.publishable(nowSeconds).values()].flatMap((position) => {
+		publishedRuns.flatMap(({ position, run }) => (run === undefined ? [] : observationOf(position, run))),
+		nowSeconds,
+	);
+	// La timeline des véhicules retient exactement ce que sert `/vehicle-positions`, tous réseaux
+	// confondus (cf. `publishedPositions`) : les positions de sortie, toutes corrections faites, véhicules
+	// sans course compris — haut-le-pied, position seule rafraîchie (cf. `useVehicleTimeline`).
+	const timeline = vehicleTimeline.record(
+		timelineRecordsOf(
+			[...publishedPositions(ALL_NETWORKS).values()].map((position) => {
 				const { trip } = position;
-				return trip?.tripId && trip.startDate
-					? observationOf(position, { tripId: trip.tripId, date: trip.startDate })
-					: [];
+				const run = !trip?.tripId
+					? undefined
+					: trip.startDate
+						? { tripId: trip.tripId, date: trip.startDate }
+						: resolveServiceRun(staticGtfs.data, candidateDays, trip.tripId, nowSeconds);
+				return { position, run };
 			}),
-			...[...relayedNetworks.vehiclePositions(nowSeconds).values()].flatMap((position) => {
-				const tripId = position.trip?.tripId;
-				const run = tripId ? resolveServiceRun(staticGtfs.data, candidateDays, tripId, nowSeconds) : undefined;
-				return run === undefined ? [] : observationOf(position, run);
-			}),
-		],
+			candidateDays,
+		),
 		nowSeconds,
 	);
 
@@ -1195,7 +1238,7 @@ async function poll() {
 	);
 
 	console.log(
-		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyOnly.length} known only to it, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${outdatedRecords} older than already seen, ${undeparted} held at their origin, ${keptOnVoiture} kept on their voiture at a terminus, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${changingBlock} awaiting a block change, ${finishedRuns} on a finished trip, ${regressions} back on a previous trip, ${handedOver} handed over at a terminus, ${awaitingHandover} silent since their handover, ${dropped} trips dropped, ${unlocated} unlocated, ${forgotten} forgotten).`,
+		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyOnly.length} known only to it, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${outdatedRecords} older than already seen, ${undeparted} held at their origin, ${keptOnVoiture} kept on their voiture at a terminus, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${changingBlock} awaiting a block change (${unmannedVoitureClaims} onto an unmanned voiture), ${finishedRuns} on a finished trip, ${regressions} back on a previous trip, ${handedOver} handed over at a terminus, ${awaitingHandover} silent since their handover, ${dropped} trips dropped, ${unlocated} unlocated, ${forgotten} forgotten; timeline: ${timeline.written} written in ${Math.round(timeline.elapsed)} ms).`,
 	);
 }
 
@@ -1207,6 +1250,33 @@ async function poll() {
 function voitureOf(tripId: string, date: string): string | undefined {
 	const blockId = staticGtfs.data.trips.get(tripId)?.blockId;
 	return blockId ? `${date}:${blockId}` : undefined;
+}
+
+/**
+ * Retient, pour chaque voiture, les véhicules qu'on y publie en ce moment, et oublie ceux qu'on n'y a pas
+ * vus depuis {@link VOITURE_CREW_MEMORY}.
+ */
+function recordCrews(nowSeconds: number) {
+	for (const { vehicleId, tripId, date } of registry.assignments(nowSeconds)) {
+		const voiture = voitureOf(tripId, date);
+		if (voiture === undefined) continue;
+		const crew = voitureCrews.get(voiture) ?? new Map<string, number>();
+		crew.set(vehicleId, nowSeconds);
+		voitureCrews.set(voiture, crew);
+	}
+	for (const [voiture, crew] of voitureCrews) {
+		for (const [vehicleId, seenAt] of crew) if (nowSeconds - seenAt > VOITURE_CREW_MEMORY) crew.delete(vehicleId);
+		if (crew.size === 0) voitureCrews.delete(voiture);
+	}
+}
+
+/**
+ * Vrai si un véhicule autre que `except` a été publié sur la voiture depuis moins de
+ * {@link VOITURE_CREW_MEMORY} : elle roule, ou vient de rouler.
+ */
+function hasCrew(voiture: string | undefined, except?: string): boolean {
+	const crew = voiture === undefined ? undefined : voitureCrews.get(voiture);
+	return crew !== undefined && [...crew.keys()].some((vehicleId) => vehicleId !== except);
 }
 
 /**
@@ -1469,6 +1539,108 @@ function observationOf(
 			timestamp: Number(position.timestamp ?? 0) || null,
 		},
 	];
+}
+
+/**
+ * Ce que la timeline des véhicules retient de chaque position publiée (cf. `useVehicleTimeline`) : la
+ * position, la course et sa voiture, l'arrêt de référence — celui où le véhicule est à quai, sinon le
+ * dernier qu'il a laissé derrière lui —, son horaire théorique, et l'écart publié.
+ *
+ * L'écart se lit dans les trip updates publiés, à l'arrêt de référence : l'horaire qu'on y retient pour
+ * un arrêt desservi est l'estimation faite juste avant le passage (cf. `useStopTimeMemory`), celui d'un
+ * arrêt à quai, le départ annoncé. Faute de quoi, l'écart annoncé à l'arrêt suivant. Il se compte
+ * contre l'horaire du GTFS, comme dans `backfillStops` : le champ `delay` de la source ne s'y prête pas.
+ */
+function timelineRecordsOf(
+	published: readonly { position: GtfsRealtime.transit_realtime.IVehiclePosition; run: ServiceRun | undefined }[],
+	days: readonly ServiceDay[],
+): TimelineRecord[] {
+	const gtfs = staticGtfs.data;
+	const { VehicleStopStatus } = GtfsRealtime.transit_realtime.VehiclePosition;
+
+	// Les trip updates publiés, par course et journée — à défaut de journée (réseaux relayés), par course.
+	const tripUpdates = new Map<string, GtfsRealtime.transit_realtime.ITripUpdate>();
+	for (const tripUpdate of store.tripUpdates.values()) {
+		const tripId = tripUpdate.trip?.tripId;
+		if (!tripId) continue;
+		if (tripUpdate.trip?.startDate) tripUpdates.set(`${tripId}|${tripUpdate.trip.startDate}`, tripUpdate);
+		if (!tripUpdates.has(tripId)) tripUpdates.set(tripId, tripUpdate);
+	}
+
+	return published.flatMap(({ position, run }) => {
+		const vehicleId = position.vehicle?.id;
+		const latitude = position.position?.latitude;
+		const longitude = position.position?.longitude;
+		if (!vehicleId || typeof latitude !== "number" || typeof longitude !== "number") return [];
+
+		const record: TimelineRecord = {
+			vehicleId,
+			positionAt: Number(position.timestamp ?? 0) || null,
+			latitude,
+			longitude,
+			bearing: typeof position.position?.bearing === "number" ? position.position.bearing : null,
+			label: position.vehicle?.label || null,
+			routeId: position.trip?.routeId || null,
+			directionId: typeof position.trip?.directionId === "number" ? position.trip.directionId : null,
+			tripId: position.trip?.tripId || null,
+			serviceDate: run?.date ?? position.trip?.startDate ?? null,
+			blockId: null,
+			stopId: position.stopId || null,
+			stopSequence: typeof position.currentStopSequence === "number" ? position.currentStopSequence : null,
+			stopStatus: typeof position.currentStatus === "number" ? position.currentStatus : null,
+			referenceStopId: null,
+			scheduledAt: null,
+			delay: null,
+		};
+		if (run === undefined) return [record];
+
+		const meta = gtfs.trips.get(run.tripId);
+		record.routeId ??= meta?.routeId ?? null;
+		record.directionId ??= meta?.directionId ?? null;
+		record.blockId = meta?.blockId || null;
+
+		const stops = gtfs.tripStopSequences.get(run.tripId);
+		const midnight = days.find((day) => day.date === run.date)?.midnight;
+		const index = stops?.findIndex((stop) => stop.stopSequence === record.stopSequence) ?? -1;
+		const current = stops?.[index];
+		if (stops === undefined || current === undefined) {
+			record.referenceStopId = record.stopId;
+			return [record];
+		}
+
+		const stopped = record.stopStatus === VehicleStopStatus.STOPPED_AT;
+		const reference = stopped || index === 0 ? current : (stops[index - 1] ?? current);
+		record.referenceStopId = reference.stopId;
+		if (midnight === undefined) return [record];
+		record.scheduledAt = midnight + reference.arrival;
+
+		const updates = (tripUpdates.get(`${run.tripId}|${run.date}`) ?? tripUpdates.get(run.tripId))?.stopTimeUpdate ?? [];
+		const at = (stop: TripStop) =>
+			updates.find((update) =>
+				typeof update.stopSequence === "number"
+					? update.stopSequence === stop.stopSequence
+					: update.stopId === stop.stopId,
+			);
+		const announced = (
+			update: GtfsRealtime.transit_realtime.TripUpdate.IStopTimeUpdate | undefined,
+			leaving: boolean,
+		) =>
+			Number(
+				(leaving
+					? (update?.departure?.time ?? update?.arrival?.time)
+					: (update?.arrival?.time ?? update?.departure?.time)) ?? 0,
+			) || undefined;
+
+		const atReference = announced(at(reference), true);
+		const atNext = reference === current ? undefined : announced(at(current), false);
+		record.delay =
+			atReference !== undefined
+				? atReference - record.scheduledAt
+				: atNext !== undefined
+					? atNext - (midnight + current.arrival)
+					: null;
+		return [record];
+	});
 }
 
 /**

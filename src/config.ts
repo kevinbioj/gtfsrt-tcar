@@ -240,6 +240,23 @@ export const VEHICLE_MEMORY_DURATION = Temporal.Duration.from({ minutes: 90 }).t
 export const BLOCK_CHANGE_CONFIRMATION = Temporal.Duration.from({ minutes: 5 }).total("seconds");
 
 /**
+ * Temps pendant lequel une voiture reste tenue par le dernier véhicule qu'on y a publié : passé ce délai
+ * sans personne, elle ne roule pas, et un changement de voiture vers elle n'est pas une permutation (cf.
+ * `poll`).
+ *
+ * Une permutation a besoin d'une contrepartie. La régulation échange deux bus, ou un bus en relève un
+ * autre : la voiture qu'un bus quitte est reprise, et celle qu'il prend avait un bus. Le SAE, lui, donne
+ * volontiers à un bus en retard le départ voisin d'une voiture qui ne roule pas ce jour-là, au même
+ * terminus, trois à cinq minutes après le sien. Il l'y laisse 5 à 15 minutes, puis le remet sur sa
+ * voiture. Le 9113 et le 9116 du T4, toutes leurs courses en rouge, ont pris ainsi le 5303, le 6209,
+ * le 6411, le 6517 et le 6518, à quai à Mont aux Malades ou au CHU. Mesuré sur la timeline du 2026-12-04
+ * au 2026-12-07 : ces écarts vers une voiture vide, alors que personne ne reprenait celle du bus,
+ * étaient au nombre de 10, et le bus est revenu sur sa voiture dans les 10 cas. Avec 90 minutes, aucun
+ * des 42 vrais changements de voiture (relèves, permutations, voitures qui démarrent) n'était concerné.
+ */
+export const VOITURE_CREW_MEMORY = Temporal.Duration.from({ minutes: 90 }).total("seconds");
+
+/**
  * Durée pendant laquelle la source doit tenir, une fois le véhicule parti du terminus, le changement de
  * voiture qu'elle lui annonçait à quai, avant qu'on l'y croie (cf. {@link ORIGIN_RADIUS}). Le SAE ne
  * remet le véhicule sur sa voiture qu'un moment après le départ : mesuré le 2026-12-05 de 17:37 à 19:07,
@@ -686,6 +703,19 @@ export const HISTORY_PASSAGE_GAP = Temporal.Duration.from({ minutes: 1 }).total(
  * continué de réhorodater.
  */
 export const HISTORY_PASSAGE_JUMP = 3;
+
+/**
+ * Base de la timeline des véhicules : chaque position publiée, avec ce qu'on publiait alors du véhicule
+ * — ligne, course, voiture, arrêt de référence, horaire et écart (cf. `useVehicleTimeline`). Une base à
+ * part de l'historique des voitures : un véhicule n'y
+ * écrit que ce que la sortie publie de neuf, mais elle grossit tout de même vite. Rien ne s'en efface.
+ */
+export const VEHICLE_TIMELINE_DB_PATH = ".cache/vehicle-timeline.sqlite";
+/**
+ * Heure locale où commence une journée d'exploitation de la timeline des véhicules : les services de
+ * soirée passent minuit, et une journée coupée à minuit couperait leurs dernières courses.
+ */
+export const VEHICLE_TIMELINE_DAY_START = Temporal.Duration.from({ hours: 4 }).total("seconds");
 
 /**
  * Identifiants de l'interface d'administration. Sans eux, l'interface n'est PAS montée du tout : une

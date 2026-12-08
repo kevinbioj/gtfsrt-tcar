@@ -11,7 +11,7 @@ export function LineBadge({
 	className,
 }: {
 	line: LineDto;
-	size?: "default" | "lg";
+	size?: "sm" | "default" | "lg";
 	className?: string;
 }) {
 	const cartridge = useCartridges().data?.get(line.routeId);
@@ -22,7 +22,12 @@ export function LineBadge({
 				src={cartridge}
 				alt={`Ligne ${line.line}`}
 				title={`Ligne ${line.line}`}
-				className={cn("shrink-0 rounded-sm", size === "lg" ? "size-6" : "size-[22px]", className)}
+				className={cn(
+					"shrink-0",
+					size === "sm" ? "rounded-[2px]" : "rounded-sm",
+					size === "lg" ? "size-6" : size === "sm" ? "size-4" : "size-[22px]",
+					className,
+				)}
 				onError={() => setBroken(cartridge)}
 			/>
 		);
@@ -31,8 +36,13 @@ export function LineBadge({
 		<span
 			title={`Ligne ${line.line}`}
 			className={cn(
-				"inline-flex shrink-0 items-center justify-center rounded-sm font-bold",
-				size === "lg" ? "h-6 min-w-7 px-1.5 text-[13px]" : "h-[22px] min-w-7 px-1.5 text-xs",
+				"inline-flex shrink-0 items-center justify-center font-bold",
+				size === "sm" ? "rounded-[2px]" : "rounded-sm",
+				size === "lg"
+					? "h-6 min-w-7 px-1.5 text-[13px]"
+					: size === "sm"
+						? "h-4 min-w-5 px-1 text-[10px]"
+						: "h-[22px] min-w-7 px-1.5 text-xs",
 				className,
 			)}
 			style={{ backgroundColor: line.color, color: line.textColor }}
