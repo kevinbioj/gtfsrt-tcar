@@ -142,6 +142,13 @@ export const LEGACY_TERMINUS_TOLERANCE = 0.1;
  */
 export const PREFERRED_POSITION_STALENESS = Temporal.Duration.from({ minutes: 2 }).total("seconds");
 /**
+ * Âge au-delà duquel la course qu'Astuce donne au véhicule cesse de primer sur celle du SAE (cf.
+ * `vehicleRecords`). Plus large que {@link PREFERRED_POSITION_STALENESS} : Astuce ne réhorodate pas
+ * toujours un véhicule à quai, et sa course y reste juste quand sa position ne situe plus rien. À
+ * 2 min, la source de la course changeait deux fois plus souvent qu'à 5 (mesuré le 2026-12-09).
+ */
+export const LEGACY_TRIP_STALENESS = Temporal.Duration.from({ minutes: 5 }).total("seconds");
+/**
  * Le parc des trois réseaux — TCAR, TAE, TNI —, véhicule par véhicule : c'est lui qui dit si un
  * véhicule est accessible en fauteuil roulant, et quelle est son immatriculation. Il ne bouge qu'au gré
  * des mises en service, d'où un rafraîchissement horaire.

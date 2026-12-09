@@ -20,6 +20,7 @@ import {
 	LEGACY_BACKFILLED_STOPS,
 	LEGACY_GTFS_URL,
 	LEGACY_TAKEOVER_DELAY,
+	LEGACY_TRIP_STALENESS,
 	LEGACY_TRIP_UPDATES_URL,
 	LINE_CARTRIDGES_INTERVAL,
 	LINE_CARTRIDGES_URL,
@@ -79,7 +80,7 @@ import { useChangeTracker } from "./gtfs-rt/track-changes.js";
 import { legacyTripUpdate, matchLegacyTrip, useLegacyGtfs } from "./gtfs-rt/use-legacy-gtfs.js";
 import { useLineLocks } from "./gtfs-rt/use-line-locks.js";
 import { deviatesFromSchedule, type MissedTrip, splitRun, useMissedTrips } from "./gtfs-rt/use-missed-trips.js";
-import { type Movement, useMovementTracker } from "./gtfs-rt/use-movement-tracker.js";
+import { type Movement, type PositionSource, useMovementTracker } from "./gtfs-rt/use-movement-tracker.js";
 import { useRealtimeStore } from "./gtfs-rt/use-realtime-store.js";
 import { useRelayedNetworks } from "./gtfs-rt/use-relayed-networks.js";
 import {
@@ -662,48 +663,19 @@ async function poll() {
 		return tripId === undefined ? undefined : locateOn(vehicleId, tripId, position);
 	};
 
-	// Le SAE perd des véhicules qui roulent bel et bien — et prête parfois leur course à un autre,
-	// figé — quand l'ancien GTFS-RT les voit encore. Ceux-là rejoignent le relevé tels qu'Astuce les
-	// décrit, et suivent le même chemin que les autres.
-	const legacyOnly = legacyOnlyVehicles(feed, nowSeconds);
-	const legacyVehicles = new Set(legacyOnly);
-	const vehicles = [...currentVehicleRecords(feed), ...legacyOnly];
+	// Astuce dit quelle course tient chaque véhicule, le SAE n'en décide qu'à défaut — Astuce muet sur le
+	// véhicule, ou en panne (cf. `vehicleRecords`).
+	const { records, outdated } = vehicleRecords(feed, nowSeconds);
+	outdatedRecords += outdated;
+	const legacyTripCount = records.filter((record) => record.legacyTrip).length;
 
 	// Le flux plante parfois en gardant un en-tête frais et une poignée de véhicules figés depuis des
 	// heures : c'est la mise à jour du plus récent véhicule qui dit s'il voit encore le réseau.
-	const latestVehicleUpdate = Math.max(0, ...vehicles.map((vehicle) => Number(vehicle?.timestamp ?? 0)));
+	const latestVehicleUpdate = Math.max(0, ...records.map(({ vehicle }) => Number(vehicle.timestamp ?? 0)));
 	if (latestVehicleUpdate > 0) missedTrips.vehicleUpdated(latestVehicleUpdate, nowSeconds);
 
-	for (const vehicle of vehicles) {
-		// « TCAR:TCAR:Vehicle::6232:LOC » → « 6232 », le numéro de parc que publient aussi les deux flux
-		// de vérification.
-		const vehicleId = sourceVehicleId(vehicle?.vehicle?.id);
-		const position = vehicle?.position;
-		if (!vehicleId || !position || !vehicle.trip?.tripId) continue;
-
-		// Plus ancien que ce que le SAE a déjà dit du véhicule : c'est une entité figée qui ressort,
-		// faute de mieux, le temps que sa course en cours revienne (cf. `freshestSaeRecord`). Rien n'en
-		// est relayé, ni course ni position ; le véhicule garde ce que le dernier relevé frais a posé.
-		if (!legacyVehicles.has(vehicle)) {
-			const recordedAt = Number(vehicle.timestamp ?? 0);
-			const freshest = freshestSaeRecord.get(vehicleId) ?? 0;
-			if (recordedAt < freshest) {
-				outdatedRecords += 1;
-				continue;
-			}
-			freshestSaeRecord.set(vehicleId, recordedAt);
-		}
-
-		// D'où vient la position qu'on publiera. Le flux SAE sort par moments des coordonnées
-		// aberrantes ; l'ancien GTFS-RT, lui, reste juste. On le préfère donc chaque fois qu'il a
-		// quelque chose d'assez frais à dire, et le SAE n'est plus qu'un repli. Tout ce qui suit ne
-		// connaît que ce relevé-là — position, date, péremption, mouvement.
-		const preferred = verificationFeed.verifiedVehicles.get(vehicleId);
-		const reading =
-			preferred !== undefined && nowSeconds - preferred.recordedAt <= PREFERRED_POSITION_STALENESS
-				? ({ source: "astuce", position: preferred.position, timestamp: preferred.recordedAt } as const)
-				: ({ source: "cityway", position, timestamp: Number(vehicle.timestamp ?? 0) } as const);
-
+	for (const { vehicleId, vehicle, reading, legacyTrip } of records) {
+		if (!vehicle.trip?.tripId) continue;
 		if (reading.source === "astuce") preferredPositions += 1;
 
 		const lastSeenAt = Math.max(sourceSeenAt.get(vehicleId) ?? 0, reading.timestamp);
@@ -737,9 +709,9 @@ async function poll() {
 		//
 		// L'ancien GTFS-RT, lui, se trompe de grille : la course qu'il annonce peut n'avoir aucune version
 		// ce jour-là. On se contente alors de la plus proche qui circule (cf. `resolveNearestRun`).
-		let run = legacyVehicles.has(vehicle)
-			? resolveNearestRun(staticGtfs.data, candidateDays, vehicle.trip.tripId, nowSeconds)
-			: resolveServiceRun(staticGtfs.data, candidateDays, vehicle.trip.tripId, nowSeconds);
+		let run =
+			resolveServiceRun(staticGtfs.data, candidateDays, vehicle.trip.tripId, nowSeconds) ??
+			(legacyTrip ? resolveNearestRun(staticGtfs.data, candidateDays, vehicle.trip.tripId, nowSeconds) : undefined);
 		if (run === undefined) unresolvedTrips += 1;
 		let tripId = run?.tripId ?? vehicle.trip.tripId;
 
@@ -1238,7 +1210,7 @@ async function poll() {
 	);
 
 	console.log(
-		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyOnly.length} known only to it, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${outdatedRecords} older than already seen, ${undeparted} held at their origin, ${keptOnVoiture} kept on their voiture at a terminus, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${changingBlock} awaiting a block change (${unmannedVoitureClaims} onto an unmanned voiture), ${finishedRuns} on a finished trip, ${regressions} back on a previous trip, ${handedOver} handed over at a terminus, ${awaitingHandover} silent since their handover, ${dropped} trips dropped, ${unlocated} unlocated, ${forgotten} forgotten; timeline: ${timeline.written} written in ${Math.round(timeline.elapsed)} ms).`,
+		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyTripCount} on its trip, ${records.length - legacyTripCount} on the SAE trip, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${outdatedRecords} older than already seen, ${undeparted} held at their origin, ${keptOnVoiture} kept on their voiture at a terminus, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${changingBlock} awaiting a block change (${unmannedVoitureClaims} onto an unmanned voiture), ${finishedRuns} on a finished trip, ${regressions} back on a previous trip, ${handedOver} handed over at a terminus, ${awaitingHandover} silent since their handover, ${dropped} trips dropped, ${unlocated} unlocated, ${forgotten} forgotten; timeline: ${timeline.written} written in ${Math.round(timeline.elapsed)} ms).`,
 	);
 }
 
@@ -1730,43 +1702,115 @@ function departureOf(run: ServiceRun | undefined, days: readonly ServiceDay[]): 
 	return midnight === undefined || scheduled === undefined ? undefined : midnight + scheduled;
 }
 
+/** Un relevé à traiter : la course annoncée au véhicule, et la position qu'on en retient. */
+type VehicleRecord = {
+	/** Numéro de parc, « 6232 ». */
+	vehicleId: string;
+	/** Au format du flux SAE ; `trip` est la course retenue, Astuce ou SAE (cf. `legacyTrip`). */
+	vehicle: GtfsRealtime.transit_realtime.IVehiclePosition;
+	/**
+	 * D'où vient la position qu'on publiera. Le flux SAE sort par moments des coordonnées aberrantes ;
+	 * Astuce, lui, reste juste. On le préfère donc chaque fois qu'il a quelque chose d'assez frais à dire
+	 * ({@link PREFERRED_POSITION_STALENESS}), et le SAE n'est plus qu'un repli. Tout ce qui suit ne
+	 * connaît que ce relevé-là — position, date, péremption, mouvement.
+	 */
+	reading: {
+		source: PositionSource;
+		position: GtfsRealtime.transit_realtime.IPosition;
+		timestamp: number;
+	};
+	/** La course vient d'Astuce, nommée d'après son propre GTFS puis rapportée au nôtre. */
+	legacyTrip: boolean;
+};
+
 /**
- * Les véhicules que seul le flux de vérification voit encore, mis au format du flux SAE.
+ * Les relevés du tour, un par véhicule, des deux flux confrontés.
  *
- * Seuls comptent ceux dont il a une course et une position assez fraîche pour être publiée
- * ({@link PREFERRED_POSITION_STALENESS}) : c'est alors sa position qui l'emporte de toute façon, et
- * sa ligne et son sens se confirment d'eux-mêmes. Le reste du traitement ne les distingue pas.
+ * **La course vient d'Astuce** dès qu'il en a un relevé de moins de {@link LEGACY_TRIP_STALENESS}. Le
+ * SAE prête et reprend les courses d'un relevé à l'autre ; Astuce, non. Mesuré le 2026-12-09 sur 1 h
+ * (08:23–09:23 UTC, un relevé par 30 s) : 92 courses passées d'un véhicule à l'autre dans le flux SAE,
+ * 87 véhicules revenus au moins une fois sur une course quittée ; une course et 11 véhicules dans
+ * Astuce, ces derniers hésitant entre deux courses de leur ligne, sans les prendre à personne. Les deux
+ * flux donnent la même course au même véhicule 93 fois sur 100.
  *
- * Sa course est nommée d'après son propre GTFS, pas d'après celui qu'on publie : elle y est rapportée
- * avant d'être injectée (cf. `matchLegacyTrip`). Faute d'équivalent — ou tant que ce GTFS n'a pas pu
- * être chargé —, l'identifiant est pris tel quel : mieux vaut un véhicule sur une course incertaine
- * que pas de véhicule du tout.
+ * **Le SAE prend le relais** quand Astuce ne dit rien d'assez frais du véhicule — véhicule qu'il ignore,
+ * relevé trop vieux, flux en panne ou figé (cf. `useVerificationFeed`). Astuce tombe bien plus souvent
+ * et bien plus longtemps que le SAE : le relais se fait véhicule par véhicule, sans rien attendre, et
+ * les gardes du relevé — voiture, titulaire de la course — amortissent le changement de source.
+ *
+ * Le seuil de la course est plus large que celui de la position : un relevé Astuce sur six a plus de
+ * 2 min, un sur dix plus de 5 (relevés non réhorodatés, à quai surtout). À 2 min, la source de la course
+ * changeait 557 fois par heure ; à 5, 278 fois. La course d'un relevé de 3 min vaut encore, sa position
+ * non : celle-ci vient alors du SAE quand il en a une.
+ *
+ * Un relevé SAE plus ancien que ce que le SAE a déjà dit du véhicule est une entité figée qui ressort,
+ * faute de mieux, le temps que sa course en cours revienne (cf. `freshestSaeRecord`) : il ne sert à rien,
+ * ni course ni position, et le véhicule garde ce que le dernier relevé frais a posé. La mémoire est
+ * tenue même quand Astuce a la main, pour que le relais n'en laisse pas passer une.
+ *
+ * La course d'Astuce est nommée d'après son propre GTFS : elle est rapportée au nôtre (cf.
+ * `matchLegacyTrip`). Faute d'équivalent — ou tant que ce GTFS n'a pas pu être chargé —,
+ * l'identifiant est pris tel quel : mieux vaut un véhicule sur une course incertaine que pas de
+ * véhicule du tout.
  */
-function legacyOnlyVehicles(
+function vehicleRecords(
 	feed: GtfsRealtime.transit_realtime.FeedMessage,
 	nowSeconds: number,
-): GtfsRealtime.transit_realtime.IVehiclePosition[] {
-	const known = new Set(feed.entity.map(({ vehicle }) => sourceVehicleId(vehicle?.vehicle?.id)));
+): { records: VehicleRecord[]; outdated: number } {
+	const sae = new Map<string, GtfsRealtime.transit_realtime.IVehiclePosition>();
+	let outdated = 0;
+	for (const vehicle of currentVehicleRecords(feed)) {
+		const vehicleId = sourceVehicleId(vehicle.vehicle?.id);
+		if (vehicleId === undefined || !vehicle.position) continue;
 
-	return [...verificationFeed.verifiedVehicles]
-		.filter(
-			([vehicleId, verified]) =>
-				!known.has(vehicleId) &&
-				verified.tripId !== undefined &&
-				nowSeconds - verified.recordedAt <= PREFERRED_POSITION_STALENESS,
-		)
-		.map(([vehicleId, verified]) => ({
-			trip: {
-				tripId:
-					matchLegacyTrip(legacyGtfs.trips, staticGtfs.data, verified.tripId ?? "") ??
-					`${HOME_NETWORK}:${verified.tripId}`,
-				routeId: verified.routeId,
-				directionId: verified.directionId,
+		const recordedAt = Number(vehicle.timestamp ?? 0);
+		if (recordedAt < (freshestSaeRecord.get(vehicleId) ?? 0)) {
+			outdated += 1;
+			continue;
+		}
+		freshestSaeRecord.set(vehicleId, recordedAt);
+		sae.set(vehicleId, vehicle);
+	}
+
+	const records: VehicleRecord[] = [];
+	for (const vehicleId of new Set([...sae.keys(), ...verificationFeed.verifiedVehicles.keys()])) {
+		const fromSae = sae.get(vehicleId);
+		const verified = verificationFeed.verifiedVehicles.get(vehicleId);
+		const age = verified === undefined ? Number.POSITIVE_INFINITY : nowSeconds - verified.recordedAt;
+
+		const reading =
+			verified !== undefined && age <= PREFERRED_POSITION_STALENESS
+				? ({ source: "astuce", position: verified.position, timestamp: verified.recordedAt } as const)
+				: fromSae?.position
+					? ({ source: "cityway", position: fromSae.position, timestamp: Number(fromSae.timestamp ?? 0) } as const)
+					: undefined;
+		// Ni position Astuce assez fraîche, ni relevé SAE : rien à situer ce tour-ci.
+		if (reading === undefined) continue;
+
+		if (verified?.tripId === undefined || age > LEGACY_TRIP_STALENESS) {
+			if (fromSae !== undefined) records.push({ vehicleId, vehicle: fromSae, reading, legacyTrip: false });
+			continue;
+		}
+
+		const tripId =
+			matchLegacyTrip(legacyGtfs.trips, staticGtfs.data, verified.tripId) ?? `${HOME_NETWORK}:${verified.tripId}`;
+		records.push({
+			vehicleId,
+			vehicle: {
+				trip: { tripId, routeId: verified.routeId, directionId: verified.directionId },
+				vehicle: { id: `TCAR:Vehicle::${vehicleId}:LOC` },
+				position: reading.position,
+				timestamp: reading.timestamp,
+				// Le rang que le SAE donne ne vaut que sur sa course : il sert à reconnaître une course au
+				// départ (cf. `strayedFromOrigin`).
+				currentStopSequence: fromSae?.trip?.tripId === tripId ? fromSae.currentStopSequence : undefined,
 			},
-			vehicle: { id: `TCAR:Vehicle::${vehicleId}:LOC` },
-			position: verified.position,
-			timestamp: verified.recordedAt,
-		}));
+			reading,
+			legacyTrip: true,
+		});
+	}
+
+	return { records, outdated };
 }
 
 /**
