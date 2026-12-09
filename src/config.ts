@@ -455,7 +455,7 @@ export const LINE_DESTINATIONS = new Map<string, string[]>([
 	["05", ["Lycée Galilée", "Théâtre des Arts"]],
 	["07", ["La Pléiade", "HDV Sotteville"]],
 	["08", ["Lycée du Cailly", "Tamarelle"]],
-	["10", ["Portes de l'Ouest", "Lycée Flaubert", "La Maine"]],
+	["10", ["Portes de l'Ouest", "Lycée Flaubert", "La Maine", "Maromme La Maine"]],
 	["11", ["Ile Lacroix", "Coll. L.de Vinci"]],
 	["15", ["Collège J. Verne", "Grand Val", "Hôtel de Ville"]],
 	["20", ["Le Chapître", "Mairie St Aubin", "Rue de l'Eglise", "Hôtel de Ville"]],
