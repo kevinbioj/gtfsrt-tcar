@@ -43,6 +43,7 @@ export const TABS: { value: MissedTripTab; label: string; keeps: (trip: MissedTr
 const REASONS: Record<MissedReason, string> = {
 	orphan: "Sans véhicule rattaché",
 	manual: "Supprimée à la main",
+	anticipated: "Voiture non honorée",
 };
 
 /**

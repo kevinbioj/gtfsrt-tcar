@@ -2157,7 +2157,8 @@ async function pollTripUpdates() {
 			[...[...presentRuns].flatMap(([run, deviates]) => (deviates ? [splitRun(run)] : [])), ...relayedDeviations],
 			nowSeconds,
 		);
-		serviceHistory.recordMisses(missedTrips.list());
+		// Une course supprimée d'avance n'a pas encore manqué : l'historique ne l'apprend qu'orpheline.
+		serviceHistory.recordMisses(missedTrips.list().filter(({ reason }) => reason !== "anticipated"));
 		serviceHistory.recordCancellations(
 			(tripId, midnight) => isCancelled(modificationIndex.cancelIndex, staticGtfs.data, tripId, midnight),
 			nowSeconds,
@@ -2177,7 +2178,7 @@ async function pollTripUpdates() {
 
 		const missedCounts = missedTrips.counts(nowSeconds);
 		console.log(
-			`✓ ${store.tripUpdates.size} trip updates (${[...sourceTrips].map(([network, count]) => `${count} ${network}`).join(", ")} from sources; ${realtimeTrips} realtime, ${scheduleOnly} source without realtime, ${cancelledTrips} source cancelled, ${scheduled.size} rebuilt from schedule, ${store.tripDepartures.size} departures announced, ${unresolvedTrips} unresolved trips, ${legacyTrips} relayed from the legacy feed, ${discardedLegacyTrips} legacy trips discarded, ${missedCounts.cancelled} missed (${missedCounts.ongoing} in progress)${missedCounts.restored > 0 ? ` + ${missedCounts.restored} restored` : ""}${missedCounts.suspended > 0 ? ` + ${missedCounts.suspended} suspended` : ""}${paused ? ", missed-trip detection paused" : orphansPaused ? ", missed-trip detection paused (no vehicle updated)" : ""}).`,
+			`✓ ${store.tripUpdates.size} trip updates (${[...sourceTrips].map(([network, count]) => `${count} ${network}`).join(", ")} from sources; ${realtimeTrips} realtime, ${scheduleOnly} source without realtime, ${cancelledTrips} source cancelled, ${scheduled.size} rebuilt from schedule, ${store.tripDepartures.size} departures announced, ${unresolvedTrips} unresolved trips, ${legacyTrips} relayed from the legacy feed, ${discardedLegacyTrips} legacy trips discarded, ${missedCounts.cancelled} missed (${missedCounts.ongoing} in progress${missedCounts.anticipated > 0 ? `, ${missedCounts.anticipated} anticipated` : ""})${missedCounts.restored > 0 ? ` + ${missedCounts.restored} restored` : ""}${missedCounts.suspended > 0 ? ` + ${missedCounts.suspended} suspended` : ""}${paused ? ", missed-trip detection paused" : orphansPaused ? ", missed-trip detection paused (no vehicle updated)" : ""}).`,
 		);
 
 		rebuildDetourEntities();
@@ -2326,7 +2327,12 @@ function describeMissedTrip({ tripId, reason }: MissedTrip): string {
 			? "?"
 			: `${String(Math.floor(departure / 3600)).padStart(2, "0")}:${String(Math.floor((departure % 3600) / 60)).padStart(2, "0")}`;
 	const line = meta === undefined ? "?" : (staticGtfs.data.routeNames.get(meta.routeId) ?? meta.routeId);
-	const why = reason === "manual" ? "supprimée à la main" : "sans véhicule rattaché";
+	const why =
+		reason === "manual"
+			? "supprimée à la main"
+			: reason === "anticipated"
+				? "voiture non honorée sur une course précédente"
+				: "sans véhicule rattaché";
 	return `${tripId} (${line} ${clock} → ${meta?.headsign ?? "?"}) non honorée : ${why}.`;
 }
 

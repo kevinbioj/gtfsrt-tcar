@@ -432,10 +432,11 @@ export type MessageDto = { code: number; message: string };
 // --- courses non honorées ---
 
 /**
- * Pourquoi une course est supprimée : partie sans véhicule rattaché (`orphan`), ou supprimée à la main
- * (`manual`).
+ * Pourquoi une course est supprimée : partie sans véhicule rattaché (`orphan`), supprimée à la main
+ * (`manual`), ou supprimée d'avance parce que sa voiture n'a pas été honorée sur une course précédente
+ * (`anticipated`).
  */
-export type MissedReason = "orphan" | "manual";
+export type MissedReason = "orphan" | "manual" | "anticipated";
 
 export type MissedTripDto = {
 	/** Course et journée de service (« TCAR:9433:20261124 »), ce qui la désigne pour la rétablir. */

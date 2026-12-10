@@ -624,6 +624,18 @@ export const LATE_ATTACHMENT_TRIPS: { routeId: string; from: string; to: string;
  */
 export const ORPHAN_TRIP_DELAY = Temporal.Duration.from({ minutes: 5 }).total("seconds");
 /**
+ * Nombre de courses de sa voiture que suit d'avance une course orpheline (cf. `useMissedTrips`) : une
+ * voiture que personne n'a prise ne fera pas non plus les suivantes, et les voyageurs doivent le savoir
+ * avant l'heure plutôt que cinq minutes après.
+ */
+export const ANTICIPATED_MISSED_TRIPS = 2;
+/**
+ * Battement au-delà duquel une voiture non honorée ne l'est plus d'avance (cf. {@link ANTICIPATED_MISSED_TRIPS}) :
+ * entre l'arrivée d'une course et le départ de la suivante, il laisse le temps d'une relève, ou d'un
+ * véhicule de remplacement.
+ */
+export const ANTICIPATED_MISSED_TRIP_GAP = Temporal.Duration.from({ hours: 1 }).total("seconds");
+/**
  * Âge au-delà duquel le relevé d'un flux SAE — trip updates ou positions, d'après son
  * `header.timestamp` — ne permet plus de constater qu'une course manque : un flux figé n'annonce plus
  * les courses qui roulent, et toutes passeraient pour absentes.

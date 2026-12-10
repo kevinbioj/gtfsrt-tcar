@@ -1398,6 +1398,7 @@ function lineName(gtfs: StaticGtfs, routeId: string): string {
 const MISSED_REASON_LABELS: Record<MissedReason, string> = {
 	orphan: "Sans véhicule rattaché",
 	manual: "Supprimée à la main",
+	anticipated: "Voiture non honorée",
 };
 
 /** L'état d'une course, tel qu'il s'écrit dans les exports — comme dans la frise. */

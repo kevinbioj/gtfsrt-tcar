@@ -236,7 +236,7 @@ function isMissedTrip(payload: unknown): payload is Omit<MissedTrip, "schedule">
 	if (typeof payload.detectedAt !== "number") return false;
 	// `absent` et `ghost`, les motifs d'avant la fusion, se relisent `orphan`.
 	if (payload.reason === "absent" || payload.reason === "ghost") payload.reason = "orphan";
-	return payload.reason === "orphan" || payload.reason === "manual";
+	return payload.reason === "orphan" || payload.reason === "manual" || payload.reason === "anticipated";
 }
 
 function isMissedTripSchedule(payload: unknown): payload is MissedTripSchedule {

@@ -1,5 +1,7 @@
 import type GtfsRealtime from "gtfs-realtime-bindings";
 import {
+	ANTICIPATED_MISSED_TRIP_GAP,
+	ANTICIPATED_MISSED_TRIPS,
 	FINISHED_TRIP_RETENTION,
 	LATE_ATTACHMENT_TRIPS,
 	MISSED_TRIP_GRACE,
@@ -16,9 +18,12 @@ import { normalizeStopName, type StaticGtfs, type TripStop } from "./use-static-
  *  - `orphan` : aucun véhicule ne la porte — personne ne l'a prise, ou celui qui l'avait l'a lâchée.
  *    Que le SAE la publie encore ou non n'y change rien ;
  *  - `manual` : l'exploitant l'a supprimée à la main (cf. `cancelManually`). Elle le reste quoi qu'il
- *    arrive — un véhicule qui s'y rattache n'y change rien —, jusqu'à ce qu'il la rétablisse.
+ *    arrive — un véhicule qui s'y rattache n'y change rien —, jusqu'à ce qu'il la rétablisse ;
+ *  - `anticipated` : elle n'est pas encore partie, mais sa voiture n'a pas été honorée sur une course
+ *    précédente, orpheline : elle est supprimée d'avance (cf. {@link ANTICIPATED_MISSED_TRIPS}), tant
+ *    qu'aucun véhicule ne se montre sur la voiture.
  */
-export type MissedReason = "orphan" | "manual";
+export type MissedReason = "orphan" | "manual" | "anticipated";
 
 /** Un arrêt de l'horaire théorique : son quai, et son heure en secondes depuis le minuit de la journée de service. */
 export type ScheduledStop = { stopId: string; time: number };
@@ -124,6 +129,14 @@ const VEHICLE_FEED_SILENCE = 60;
  * planté peut garder un en-tête frais et quelques véhicules figés, et plus aucune course n'y porterait
  * de véhicule.
  *
+ * Une voiture non honorée ne fait pas non plus ses courses suivantes : les {@link ANTICIPATED_MISSED_TRIPS}
+ * qui suivent une course orpheline sont supprimées d'avance (`anticipated`), sauf à partir de celle qui
+ * part plus de {@link ANTICIPATED_MISSED_TRIP_GAP} après l'arrivée de la précédente — une relève, un
+ * véhicule de remplacement ont le temps de venir. Un véhicule qui se montre sur l'une d'elles — à son
+ * terminus, avant même son départ — lève la suppression d'avance à partir d'elle, et un véhicule qui se
+ * rattache enfin à la course orpheline la lève toute. À son départ, une course supprimée d'avance qui n'a
+ * toujours pas de véhicule se juge comme les autres, et devient orpheline à son tour.
+ *
  * Un constat tient jusqu'au bout de la journée, même quand la course sort du flux SAE à son heure
  * d'arrivée, à moins qu'un véhicule ne s'y rattache ou que l'exploitant ne la rétablisse. Le
  * rétablissement ne vaut que pour cette course-là, ce jour-là : tout s'oublie avec la journée de
@@ -185,6 +198,7 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Rest
 		const trip = missed.get(run);
 		if (trip === undefined || restoredAt.has(run)) return false;
 		if (trip.reason === "manual") return true;
+		// Orpheline, ou supprimée d'avance : un véhicule qui s'y montre la lève sur-le-champ.
 		return !isAttached(run, nowSeconds) && !orphansSuspended(nowSeconds);
 	};
 
@@ -266,8 +280,9 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Rest
 			// course dont le départ théorique n'est pas venu ne peut être orpheline, non plus : le constat
 			// tenait d'un départ annoncé pour un autre exemplaire (cf. `evaluate`).
 			for (const [run, { tripId, date, reason, schedule }] of missed) {
-				// Supprimée à la main : elle ne tombe que rétablie.
-				if (reason === "manual") continue;
+				// Supprimée à la main : elle ne tombe que rétablie. Supprimée d'avance : elle suit la voiture
+				// (cf. `anticipate`).
+				if (reason !== "orphan") continue;
 				const midnight = days.find((day) => day.date === date)?.midnight;
 				const isExempt = midnight === undefined || exempt(tripId, midnight);
 				const isDue = midnight !== undefined && midnight + schedule.departure.time <= nowSeconds;
@@ -276,18 +291,76 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Rest
 				restoredAt.delete(run);
 			}
 
+			/**
+			 * Les courses que leur voiture, non honorée sur une course orpheline, ne fera pas non plus :
+			 * jusqu'à {@link ANTICIPATED_MISSED_TRIPS} à sa suite, tant que chacune part au plus
+			 * {@link ANTICIPATED_MISSED_TRIP_GAP} après l'arrivée de la précédente, et qu'aucun véhicule ne
+			 * s'est montré sur elle — il honore la voiture à partir de là. Une course que l'exploitant a
+			 * rétablie n'en entraîne aucune. Celles qui ne sont plus à supprimer d'avance tombent ; rend les
+			 * nouvelles, pour le journal.
+			 *
+			 * Ne dépend que de ce que le module sait déjà : se fait aussi quand le constat est suspendu, pour
+			 * qu'un véhicule qui s'y montre la lève sans attendre le retour des flux.
+			 */
+			const anticipate = (): MissedTrip[] => {
+				const wanted = new Map<string, ServiceRun>();
+				for (const [run, { date, reason, schedule }] of missed) {
+					if (reason !== "orphan" || restoredAt.has(run) || schedule.blockId === null) continue;
+					const day = days.find((candidate) => candidate.date === date);
+					if (day === undefined) continue;
+
+					let previousArrival = schedule.arrival.time;
+					let remaining = ANTICIPATED_MISSED_TRIPS;
+					for (const tripId of voitureTrips(gtfs, schedule.blockId)) {
+						if (remaining === 0) break;
+						const meta = gtfs.trips.get(tripId);
+						const departure = gtfs.tripDepartures.get(tripId);
+						const arrival = gtfs.tripArrivals.get(tripId);
+						if (meta === undefined || !day.services.has(meta.serviceId)) continue;
+						if (departure === undefined || arrival === undefined || departure <= schedule.departure.time) continue;
+						if (departure - previousArrival > ANTICIPATED_MISSED_TRIP_GAP) break;
+
+						const next = tripRun(tripId, date);
+						// Un véhicule s'y est montré : la voiture est honorée à partir d'elle.
+						if (attachedAt.has(next) || completed.has(next)) break;
+						remaining -= 1;
+						previousArrival = arrival;
+						if (exempt(tripId, day.midnight) || !judged(tripId, day.midnight)) continue;
+						wanted.set(next, { tripId, date });
+					}
+				}
+
+				for (const [run, { reason }] of missed) {
+					if (reason !== "anticipated" || wanted.has(run)) continue;
+					missed.delete(run);
+					restoredAt.delete(run);
+				}
+				const added: MissedTrip[] = [];
+				for (const [run, { tripId, date }] of wanted) {
+					if (missed.has(run)) continue;
+					const schedule = scheduleOf(gtfs, tripId);
+					if (schedule === undefined) continue;
+					const trip: MissedTrip = { tripId, date, reason: "anticipated", detectedAt: nowSeconds, schedule };
+					missed.set(run, trip);
+					added.push(trip);
+				}
+				return added;
+			};
+
 			const paused =
 				!tripFeedHealthy || vehicleFeedAt === undefined || nowSeconds - vehicleFeedAt > VEHICLE_FEED_SILENCE;
 			const orphansPaused = orphansSuspended(nowSeconds);
 			// Sans véhicule mis à jour, rien ne se constate : ce sera au retour du flux.
-			if (paused || orphansPaused) return { detected: [], paused, orphansPaused };
+			if (paused || orphansPaused) return { detected: anticipate(), paused, orphansPaused };
 
 			const detected: MissedTrip[] = [];
 			for (const { date, midnight, services } of days) {
 				for (const serviceId of services) {
 					for (const tripId of gtfs.serviceTrips.get(serviceId) ?? []) {
 						const run = tripRun(tripId, date);
-						if (missed.has(run) || completed.has(run)) continue;
+						// Supprimée d'avance, elle se juge à son départ comme les autres : orpheline, elle l'est
+						// pour de bon.
+						if ((missed.has(run) && missed.get(run)?.reason !== "anticipated") || completed.has(run)) continue;
 
 						const departure = departsAt({ tripId, date });
 						const arrival = arrivesAt({ tripId, date });
@@ -313,6 +386,7 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Rest
 				}
 			}
 
+			detected.push(...anticipate());
 			return { detected, paused, orphansPaused };
 		},
 
@@ -359,14 +433,22 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Rest
 		 * Combien de courses sont publiées supprimées dans la journée, combien le sont en ce moment — celles
 		 * dont l'heure d'arrivée théorique n'est pas passée —, combien ont été rétablies, et combien ne
 		 * sont plus publiées supprimées faute de véhicule mis à jour (cf. {@link MISSED_TRIP_VEHICLE_SILENCE}).
+		 * `anticipated` : celles d'entre les publiées qui le sont d'avance, leur voiture n'ayant pas été honorée.
 		 */
-		counts(nowSeconds: number): { cancelled: number; ongoing: number; restored: number; suspended: number } {
+		counts(nowSeconds: number): {
+			cancelled: number;
+			ongoing: number;
+			anticipated: number;
+			restored: number;
+			suspended: number;
+		} {
 			const days = serviceDays(staticGtfs.data, [-1, 0, 1]);
 			let cancelled = 0;
 			let ongoing = 0;
+			let anticipated = 0;
 			let restored = 0;
 			let suspended = 0;
-			for (const [run, { date, schedule }] of missed) {
+			for (const [run, { date, reason, schedule }] of missed) {
 				if (restoredAt.has(run)) {
 					restored += 1;
 					continue;
@@ -376,10 +458,11 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Rest
 					continue;
 				}
 				cancelled += 1;
+				if (reason === "anticipated") anticipated += 1;
 				const midnight = days.find((day) => day.date === date)?.midnight;
 				if (midnight !== undefined && midnight + schedule.arrival.time >= nowSeconds) ongoing += 1;
 			}
-			return { cancelled, ongoing, restored, suspended };
+			return { cancelled, ongoing, anticipated, restored, suspended };
 		},
 	};
 }
@@ -433,6 +516,30 @@ export function scheduleOf(gtfs: StaticGtfs, tripId: string): MissedTripSchedule
 		departure: { stopId: first.stopId, time: departure },
 		arrival: { stopId: last.stopId, time: arrival },
 	};
+}
+
+/** Voiture (`block_id`) → ses courses, toutes journées confondues, par départ théorique ; par GTFS chargé. */
+const voitureTripsIndex = new WeakMap<StaticGtfs, Map<string, string[]>>();
+
+/**
+ * Les courses de la voiture, dans l'ordre de leur départ théorique, toutes journées de service confondues :
+ * à chacun de ne garder que celles d'une journée (cf. `ServiceDay.services`).
+ */
+function voitureTrips(gtfs: StaticGtfs, blockId: string): readonly string[] {
+	let index = voitureTripsIndex.get(gtfs);
+	if (index === undefined) {
+		index = new Map();
+		for (const [tripId, { blockId: block }] of gtfs.trips) {
+			if (block === "") continue;
+			const trips = index.get(block) ?? [];
+			trips.push(tripId);
+			index.set(block, trips);
+		}
+		const departure = (tripId: string) => gtfs.tripDepartures.get(tripId) ?? Number.POSITIVE_INFINITY;
+		for (const trips of index.values()) trips.sort((a, b) => departure(a) - departure(b));
+		voitureTripsIndex.set(gtfs, index);
+	}
+	return index.get(blockId) ?? [];
 }
 
 /** Les quais de chaque entrée de {@link LATE_ATTACHMENT_TRIPS}, par GTFS chargé. */
