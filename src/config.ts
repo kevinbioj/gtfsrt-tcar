@@ -276,6 +276,20 @@ export const VOITURE_CREW_MEMORY = Temporal.Duration.from({ minutes: 90 }).total
 export const DEPARTURE_CONFIRMATION = Temporal.Duration.from({ minutes: 2 }).total("seconds");
 
 /**
+ * Avance au-delà de laquelle la course d'une autre voiture, annoncée à un véhicule loin de son terminus
+ * de départ, n'est pas même comptée comme changement de voiture (cf. {@link BLOCK_CHANGE_CONFIRMATION}) :
+ * il roule, elle ne part que plus tard à l'horaire. Le 2026-12-10, la rame 852, relevée à 21:29 sur la
+ * 21:35 de sa voiture (9006) à Boulingrin, s'est vu annoncer la 22:26 de la 9021, tenue par la 832 qui
+ * la roulait encore en sens inverse ; l'annonce a tenu 15 min, la 852 a été publiée en route sur une
+ * course partant 47 min plus tard, et la 21:35 constatée orpheline.
+ *
+ * L'horaire théorique compte, et non le départ annoncé : un SAE qui croit le véhicule sur la course en
+ * avance d'autant son départ prévu. Un bus qui part un peu en avance sur la course d'une autre voiture
+ * reste en deçà.
+ */
+export const PREMATURE_CLAIM_LEAD = Temporal.Duration.from({ minutes: 5 }).total("seconds");
+
+/**
  * Durée pendant laquelle un réseau relayé doit annoncer un véhicule sans interruption sur une autre
  * voiture (`block_id`) que la sienne, avant qu'on l'y croie (cf. `useRelayedBlockLocks`).
  */

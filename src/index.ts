@@ -29,6 +29,7 @@ import {
 	ORIGIN_RADIUS,
 	PORT,
 	PREFERRED_POSITION_STALENESS,
+	PREMATURE_CLAIM_LEAD,
 	REALTIME_LINES,
 	RELAYED_NETWORKS,
 	ROAD_GRAPH_PATH,
@@ -638,6 +639,7 @@ async function poll() {
 	let heldByOther = 0;
 	let changingBlock = 0;
 	let unmannedVoitureClaims = 0;
+	let prematureClaims = 0;
 	let finishedRuns = 0;
 	let regressions = 0;
 	let awaitingHandover = 0;
@@ -954,6 +956,30 @@ async function poll() {
 				departsAt = departureOf(own, candidateDays);
 			} else if (!bound) blockChanges.delete(vehicleId);
 			else {
+				// Loin de son terminus de départ, le véhicule roule : la course d'une autre voiture qui ne part
+				// que dans plus de {@link PREMATURE_CLAIM_LEAD} n'est pas la sienne. L'annonce n'est pas
+				// comptée, et ne le sera pas davantage à l'approche de ce départ.
+				const atOrigin = isAtOrigin(run.tripId, movedPosition);
+				const claimedMidnight = candidateDays.find(({ date }) => date === run?.date)?.midnight;
+				const claimedDeparture = staticGtfs.data.tripDepartures.get(run.tripId);
+				const lead =
+					claimedMidnight === undefined || claimedDeparture === undefined
+						? undefined
+						: claimedMidnight + claimedDeparture - nowSeconds;
+				if (!atOrigin && lead !== undefined && lead > PREMATURE_CLAIM_LEAD) {
+					blockChanges.delete(vehicleId);
+					changingBlock += 1;
+					prematureClaims += 1;
+					console.warn(
+						`\t✘ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} — voiture ${currentVoiture} → ${claimedVoiture} (course ${tripId}) annoncée en route, ${Math.round(lead / 60)} min avant son départ : ignorée.`,
+					);
+					if (
+						registry.refresh(vehicleId, movedPosition, timestamp, occupancyStatus, relocate(vehicleId, movedPosition))
+					)
+						refreshed += 1;
+					continue;
+				}
+
 				const previous = blockChanges.get(vehicleId);
 				const pending = previous?.voiture === claimedVoiture ? previous : undefined;
 				const since = pending?.since ?? nowSeconds;
@@ -965,7 +991,6 @@ async function poll() {
 				// qu'elle lui soit tenue un moment ensuite : le SAE ne se reprend parfois qu'en route (cf.
 				// {@link DEPARTURE_CONFIRMATION}). Pour la même raison, la confirmation au long cours
 				// n'aboutit jamais à quai : un bus qui patiente n'a encore rien prouvé.
-				const atOrigin = isAtOrigin(run.tripId, movedPosition);
 				const seenAtOrigin = (pending?.seenAtOrigin ?? false) || atOrigin;
 				const departedAt = seenAtOrigin && !atOrigin ? (pending?.departedAt ?? nowSeconds) : undefined;
 				const departed = departedAt !== undefined && nowSeconds - departedAt >= DEPARTURE_CONFIRMATION;
@@ -1210,7 +1235,7 @@ async function poll() {
 	);
 
 	console.log(
-		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyTripCount} on its trip, ${records.length - legacyTripCount} on the SAE trip, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${outdatedRecords} older than already seen, ${undeparted} held at their origin, ${keptOnVoiture} kept on their voiture at a terminus, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${changingBlock} awaiting a block change (${unmannedVoitureClaims} onto an unmanned voiture), ${finishedRuns} on a finished trip, ${regressions} back on a previous trip, ${handedOver} handed over at a terminus, ${awaitingHandover} silent since their handover, ${dropped} trips dropped, ${unlocated} unlocated, ${forgotten} forgotten; timeline: ${timeline.written} written in ${Math.round(timeline.elapsed)} ms).`,
+		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyTripCount} on its trip, ${records.length - legacyTripCount} on the SAE trip, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${outdatedRecords} older than already seen, ${undeparted} held at their origin, ${keptOnVoiture} kept on their voiture at a terminus, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${changingBlock} awaiting a block change (${unmannedVoitureClaims} onto an unmanned voiture, ${prematureClaims} onto a trip not yet due), ${finishedRuns} on a finished trip, ${regressions} back on a previous trip, ${handedOver} handed over at a terminus, ${awaitingHandover} silent since their handover, ${dropped} trips dropped, ${unlocated} unlocated, ${forgotten} forgotten; timeline: ${timeline.written} written in ${Math.round(timeline.elapsed)} ms).`,
 	);
 }
 
