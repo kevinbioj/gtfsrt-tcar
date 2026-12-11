@@ -1016,14 +1016,17 @@ export function useServiceHistory(path: string, staticGtfs: { data: StaticGtfs; 
 
 				// Ses passages se suivent dès le terminus — c'est là que se date son départ —, mais il n'est
 				// rattaché à la course qu'une fois parti : situé au-delà du premier arrêt, ou, faute de le
-				// situer, passé l'heure de départ. Celui qui l'attend à quai ne l'a pas encore prise.
+				// situer, sur une position relevée passé l'heure de départ. Celui qui l'attend à quai ne l'a pas
+				// encore prise ; celui que le feed garde en attendant son départ (cf. `DEPARTURE_GRACE`) sur une
+				// position figée d'avant l'heure non plus : 4001 F7, le 2026-12-11, figé dès 09:26 au terminus,
+				// était sans cela « vu » sur la course de 09:55 jusqu'à ce que le feed le lâche à 10:05.
 				recordPassages(gtfs, uid, observation, nowSeconds);
 				const key = `${uid}|${vehicleId}`;
 				const first = gtfs.tripStopSequences.get(run.tripId)?.[0]?.stopSequence;
 				const leftTerminus =
 					observation.stopSequence !== null && first !== undefined
 						? observation.stopSequence > first
-						: nowSeconds >= departsAt;
+						: Math.min(observation.timestamp ?? nowSeconds, nowSeconds) >= departsAt;
 				if (!leftTerminus) continue;
 
 				// Revu après plus d'une fenêtre d'absence, il repart d'une nouvelle présence : c'est ce qui
