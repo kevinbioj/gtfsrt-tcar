@@ -173,8 +173,9 @@ const lineLocks = useLineLocks(restored?.lineLocks);
 const movementTracker = useMovementTracker(restored?.movements);
 /**
  * Véhicule → dernière course (cf. `tripRun`) que la source lui a prêtée et que la vérification a
- * confirmée, qu'elle ait été publiée ou non. C'est elle qui dit si un véhicule publié sur une course
- * la réclame encore, quand un autre la réclame à son tour (cf. `poll`).
+ * confirmée, qu'elle ait été publiée ou non — y compris celle d'une autre voiture qu'on ne lui croit
+ * pas encore. C'est elle qui dit si un véhicule publié sur une course la réclame encore, quand un autre
+ * la réclame à son tour (cf. `poll`).
  */
 const announcedRuns = new Map<string, string>();
 /**
@@ -1027,8 +1028,8 @@ async function poll() {
 			continue;
 		}
 
-		/** La course que la source annonce, quand on lui substitue celle de sa voiture (cf. `voitureContinuation`). */
-		let sourceRun: ServiceRun | undefined;
+		/** Changement de voiture confirmé, qui n'est consommé qu'une fois la course effectivement prise. */
+		let confirmedBlockChange: { from: string | undefined; to: string; departed: boolean } | undefined;
 		if (run !== undefined) {
 			const current = registry.run(vehicleId);
 			if (current !== undefined && precedesFinished(run, current, candidateDays, nowSeconds)) {
@@ -1037,6 +1038,14 @@ async function poll() {
 					refreshed += 1;
 				continue;
 			}
+
+			// Ce que la source annonce, avant tout jugement sur la voiture : un titulaire que le SAE a mis
+			// sur une autre course ne réclame plus la sienne, même si on ne l'y croit pas encore. Le
+			// 2026-12-12 sur le T3, le 6409 immobilisé à Durécu-Lavoisier sur la course de la 01, remplacé
+			// par le 6237 de la 13 : le SAE a passé le 6409 sur la 13 à 17:06, mais l'annonce, écartée
+			// comme changement de voiture à quai, n'était jamais retenue ; le 6409 passait pour réclamer
+			// toujours la course de la 01, et le 6237, parti avec, n'y a été publié qu'à 17:16.
+			announcedRuns.set(vehicleId, tripRun(run.tripId, run.date));
 
 			const currentVoiture = current === undefined ? undefined : voitureOf(current.tripId, current.date);
 			const claimedVoiture = voitureOf(run.tripId, run.date);
@@ -1096,7 +1105,6 @@ async function poll() {
 					seenAtOrigin: true,
 					departedAt: undefined,
 				});
-				sourceRun = run;
 				run = own;
 				tripId = own.tripId;
 				departsAt = departureOf(own, candidateDays);
@@ -1170,10 +1178,9 @@ async function poll() {
 					continue;
 				}
 
-				blockChanges.delete(vehicleId);
-				console.log(
-					`\t⇄ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} — change de voiture${departed ? " au départ du terminus" : ""} : ${currentVoiture} → ${claimedVoiture}.`,
-				);
+				// L'annonce reste comptée tant que la course n'a pas changé de main : tenue par un autre
+				// (ci-dessous), elle passera dès qu'il la lâche, sans repartir pour un délai de confirmation.
+				confirmedBlockChange = { from: currentVoiture, to: claimedVoiture, departed };
 			}
 		}
 
@@ -1190,12 +1197,10 @@ async function poll() {
 		// sienne lui soit confirmée : une course n'a jamais deux véhicules. Un titulaire dont on ignore
 		// ce qu'il réclame — publié avant un redémarrage — la garde.
 		if (run !== undefined) {
+			// Comparée à ce que la source annonce au titulaire (cf. `announcedRuns`), et non à la course de
+			// sa voiture qu'on lui garde à quai : si elle annonce à un autre véhicule la course qu'on garde
+			// à celui-ci, c'est que la régulation les a permutés, et l'autre la reprend aussitôt.
 			const claimed = tripRun(run.tripId, run.date);
-			// Ce que la source lui annonce, et non la course de sa voiture qu'on lui garde à quai : si elle
-			// annonce à un autre véhicule la course qu'on garde à celui-ci, c'est que la régulation les a
-			// permutés, et l'autre la reprend aussitôt.
-			announcedRuns.set(vehicleId, sourceRun === undefined ? claimed : tripRun(sourceRun.tripId, sourceRun.date));
-
 			const holder = registry.holderOf(run.tripId, run.date, vehicleId, nowSeconds);
 			// Un titulaire que sa destination envoie sur l'autre branche n'a pas cette course, quoi qu'il réclame.
 			const holderAstray =
@@ -1204,13 +1209,20 @@ async function poll() {
 			if (holder !== undefined && !holderAstray && (announcedRuns.get(holder) ?? claimed) === claimed) {
 				heldByOther += 1;
 				console.warn(
-					`\t✘ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} — course ${tripId} tenue par ${holder}.`,
+					`\t✘ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} — course ${tripId} tenue par ${holder}${confirmedBlockChange ? `, changement de voiture ${confirmedBlockChange.from} → ${confirmedBlockChange.to} confirmé` : ""}.`,
 				);
 
 				if (registry.refresh(vehicleId, movedPosition, timestamp, occupancyStatus, relocate(vehicleId, movedPosition)))
 					refreshed += 1;
 				else unknownVehicles += 1;
 				continue;
+			}
+
+			if (confirmedBlockChange !== undefined) {
+				blockChanges.delete(vehicleId);
+				console.log(
+					`\t⇄ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} — change de voiture${confirmedBlockChange.departed ? " au départ du terminus" : ""} : ${confirmedBlockChange.from} → ${confirmedBlockChange.to}.`,
+				);
 			}
 
 			if (holder !== undefined) {
