@@ -53,14 +53,20 @@ export const VEHICLE_POSITIONS_URL =
 /** Rafraîchissement des positions, relevés TCAR comme réseaux relayés. */
 export const VEHICLE_POSITIONS_INTERVAL = Temporal.Duration.from({ seconds: 10 }).total("milliseconds");
 /**
- * La même donnée SAE, en JSON non compressé (~190 Ko) mais complète : elle seule porte la girouette
- * du véhicule. On ne s'en sert que pour vérifier la ligne du flux source, en confrontant cette
- * girouette aux destinations déclarées de la ligne ({@link LINE_DESTINATIONS}) — d'où un
- * rafraîchissement espacé, une girouette ne changeant qu'aux terminus.
+ * La même donnée SAE, en JSON non compressé (280 à 420 Ko en journée, mesuré le 2026-12-12) mais
+ * complète : elle seule porte la girouette du véhicule. On s'en sert pour vérifier la ligne du flux
+ * source, en confrontant cette girouette aux destinations déclarées de la ligne
+ * ({@link LINE_DESTINATIONS}), et pour juger la course sur la destination ({@link DESTINATION_STOPS},
+ * {@link PULL_OUT_DESTINATIONS}).
+ *
+ * Rechargé chaque minute, et non plus toutes les cinq : le SAE y alterne ses lots comme dans le
+ * GTFS-RT, et un véhicule ne figure que dans un relevé sur deux environ. Le 2026-12-12, la 848, sortie
+ * vers Europe et visible 8 min, n'a jamais eu de girouette en production : aucun des deux instantanés
+ * chargés ne la portait, et sa mise en ligne ne pouvait être reconnue.
  */
 export const VEHICLE_MONITORING_URL =
 	"https://api.mrn.cityway.fr/dataflow/realtime/vehicle-monitoring?provider=TCAR&dataFormat=SIRI-LITE";
-export const VEHICLE_MONITORING_INTERVAL = Temporal.Duration.from({ minutes: 5 }).total("milliseconds");
+export const VEHICLE_MONITORING_INTERVAL = Temporal.Duration.from({ minutes: 1 }).total("milliseconds");
 /**
  * Les trip updates du SAE. `realtime/stop-monitoring` en est la source, 20 s plus fraîche en médiane
  * (mesuré le 2026-11-30), mais sans compression : ~180 Ko par relevé contre ~110 Ko ici, soit
@@ -505,6 +511,112 @@ export const LINE_DESTINATIONS = new Map<string, string[]>([
 	["95", ["Champlain", "Mont aux Malades"]],
 	["98", ["Hôtel de Ville", "La Pléiade", "Cateliers"]],
 ]);
+
+/**
+ * Quais qu'impose la destination du SAE, là où elle départage des courses de même ligne et de même
+ * sens. Le métro, au départ de Boulingrin, file vers Georges Braque (par Avenue de Caen) ou vers
+ * Technopôle (par Europe) ; vers Boulingrin, la destination porte le quai d'arrivée — « Boulingrin C » —,
+ * celui que le GTFS donne à la course (`stop_times.txt`).
+ *
+ * Le SAE prête volontiers à une rame la course d'une autre voiture, et la course d'une branche à la
+ * rame qui part sur l'autre : 2026-12-12, la 843, partie vers Technopôle et affichée comme telle, a
+ * reçu la 2848 vers Georges Braque, publiée dix minutes. La destination du SAE fait foi : une course qui
+ * ne dessert pas le quai qu'elle impose est écartée, et le véhicule recalé sur une course qui le
+ * dessert — une autre que la source lui prête, sinon celle dont l'horaire colle à sa position (cf.
+ * `recalibrateOnDestination`).
+ *
+ *  - `routeId`, `directionId` : la ligne et le sens visés, au format du GTFS ;
+ *  - `stops` : pour chaque quai (`stop_id` du GTFS) que toute course concernée dessert, les
+ *    destinations du SAE qui l'imposent, écrites comme dans {@link LINE_DESTINATIONS}.
+ *
+ * Une destination absente de la table pour la ligne et le sens de la course (tronc commun, girouette
+ * de la course précédente encore affichée au terminus) ne dit rien : aucune course n'est jugée sur elle.
+ */
+export const DESTINATION_STOPS: {
+	routeId: string;
+	directionId: number;
+	stops: { stopId: string; destinations: string[] }[];
+}[] = [
+	{
+		routeId: "TCAR:90",
+		directionId: 0,
+		stops: [
+			{
+				stopId: "TCAR:AVCAE0",
+				destinations: ["Avenue de Caen", "Place du 8-Mai", "Saint-Julien", "J.F. Kennedy", "Georges Braque"],
+			},
+			{
+				stopId: "TCAR:EUROP0",
+				destinations: ["Europe", "Honoré de Balzac", "HDV Sotteville", "Toit Familial", "Ernest Renan", "Technopôle"],
+			},
+		],
+	},
+	{
+		routeId: "TCAR:90",
+		directionId: 1,
+		stops: [
+			{ stopId: "TCAR:ABOU", destinations: ["Boulingrin A"] },
+			{ stopId: "TCAR:BBOU", destinations: ["Boulingrin B"] },
+			{ stopId: "TCAR:CBOU", destinations: ["Boulingrin C"] },
+			{ stopId: "TCAR:DBOU", destinations: ["Boulingrin D"] },
+		],
+	},
+];
+/**
+ * Écart toléré entre l'horaire théorique d'une course, à l'endroit où l'on situe le véhicule, et
+ * l'instant présent, pour l'y recaler d'après sa destination (cf. {@link DESTINATION_STOPS}) : jusqu'à
+ * `late` de retard, `early` d'avance. À quai au premier arrêt, le véhicule attend son départ : l'avance
+ * y va jusqu'à {@link HANDOVER_MAX_LAYOVER}.
+ */
+export const DESTINATION_RECALIBRATION = {
+	late: Temporal.Duration.from({ minutes: 15 }).total("seconds"),
+	early: Temporal.Duration.from({ minutes: 3 }).total("seconds"),
+};
+
+/**
+ * Girouettes de mise en ligne : la destination qu'affiche un véhicule en route vers le premier arrêt
+ * d'une course qui ne part pas d'un terminus de dépôt, et ce premier arrêt. Le SAE ne rattache jamais
+ * le véhicule à cette course : il lui prête celle, dans l'autre sens, dont il parcourt le tracé en
+ * sortant du dépôt.
+ *
+ * Le métro qui sort de Saint-Julien pour un départ d'Europe vers Technopôle (capture du 2026-12-12,
+ * 3238 de 12:31 et 3237 de 12:45) : il remonte la branche Georges Braque, où le SAE lui donne la course
+ * vers Boulingrin d'une autre voiture qui passe — la 848 la 3411 de la 9001, la 839 la 3218 de la
+ * 9010 —, en sens A et girouette « Europe ». Passé Avenue de Caen, il bifurque vers Europe : le SAE le
+ * perd (la 848, 26 min durant), ou le garde sous cette course figée à Avenue de Caen, position à jour
+ * (la 839, à l'heure tout du long). Il ne le retrouve qu'à Technopôle, sur la course suivante de sa
+ * voiture. Le départ d'Europe ne recevait jamais de véhicule, et partait non honoré avec les deux
+ * suivantes de sa voiture.
+ *
+ * Une course que la source lui prête dans l'autre sens que la course de mise en ligne est démentie (cf.
+ * `contradictsDestination`), et le véhicule rattaché au prochain départ de `originStopId` que personne ne
+ * tient (cf. {@link PULL_OUT_ATTACHMENT}). Une course du même sens n'est jugée que sur
+ * {@link DESTINATION_STOPS} : la girouette n'y départage que la branche.
+ *
+ *  - `routeId`, `directionId` : la ligne et le sens des courses de mise en ligne, au format du GTFS ;
+ *  - `destination` : la girouette, écrite comme dans {@link LINE_DESTINATIONS} ;
+ *  - `originStopId` : le premier arrêt de ces courses (`stop_id` du GTFS).
+ */
+export const PULL_OUT_DESTINATIONS: {
+	routeId: string;
+	directionId: number;
+	destination: string;
+	originStopId: string;
+}[] = [{ routeId: "TCAR:90", directionId: 0, destination: "Europe", originStopId: "TCAR:EUROP0" }];
+/**
+ * Fenêtre où chercher la course de mise en ligne d'un véhicule qui affiche sa girouette (cf.
+ * {@link PULL_OUT_DESTINATIONS}) : un départ d'ici `lead`, ou passé depuis moins de `late`. Le
+ * 2026-12-12, le métro apparaissait à Saint-Julien 10 à 12 minutes avant le départ d'Europe, jusqu'à
+ * 2 minutes après pour un départ tardif.
+ *
+ * `late` reste court : le métro de 12:45, apparu à 12:35, aurait sinon pris le départ de 12:31 au métro
+ * qui le faisait, perdu du SAE. Rattaché, le véhicule garde sa course jusqu'à son arrivée, même perdu de
+ * la source (cf. `holdUntil`) : un départ manqué l'est par une rame qui n'est jamais sortie.
+ */
+export const PULL_OUT_ATTACHMENT = {
+	lead: Temporal.Duration.from({ minutes: 20 }).total("seconds"),
+	late: Temporal.Duration.from({ minutes: 3 }).total("seconds"),
+};
 
 /**
  * Un quai qu'une info trafic annonce supprimé mais que les courses desservent bel et bien : la

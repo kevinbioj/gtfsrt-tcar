@@ -1,5 +1,5 @@
-import { DEPOT_DESTINATIONS, LINE_DESTINATIONS } from "../config.js";
-import { normalizeStopName } from "./use-static-gtfs.js";
+import { DEPOT_DESTINATIONS, DESTINATION_STOPS, LINE_DESTINATIONS, PULL_OUT_DESTINATIONS } from "../config.js";
+import { normalizeStopName, type StaticGtfs } from "./use-static-gtfs.js";
 import type { VerifiedVehicle } from "./use-verification-feed.js";
 
 /** Ce que le flux source annonce d'un véhicule, réduit à ce que la vérification examine. */
@@ -110,4 +110,58 @@ export function isDeclaredDestination(lineId: string, destinationName: string): 
 	if (!wanted) return false;
 
 	return destinations.some((name) => normalizeStopName(name) === wanted);
+}
+
+/**
+ * Le quai qu'impose la destination du SAE aux courses de cette ligne et de ce sens (cf.
+ * {@link DESTINATION_STOPS}), ou `undefined` quand elle ne les départage pas : ligne ou sens absents
+ * de la table, destination qui n'y figure pas, girouette inconnue ou absente.
+ */
+export function destinationStop(routeId: string, directionId: number, destinationName: string): string | undefined {
+	const wanted = normalizeStopName(destinationName);
+	if (!wanted) return undefined;
+
+	return DESTINATION_STOPS.find((entry) => entry.routeId === routeId && entry.directionId === directionId)?.stops.find(
+		({ destinations }) => destinations.some((name) => normalizeStopName(name) === wanted),
+	)?.stopId;
+}
+
+/**
+ * Vrai si la course ne dessert pas le quai qu'impose la destination du SAE : le métro affiché vers
+ * Technopôle sur une course vers Georges Braque, ou vers « Boulingrin C » sur une course qui arrive au
+ * quai B. Vrai aussi pour une girouette de mise en ligne sur une course de l'autre sens : le métro
+ * affiché vers Europe sur une course vers Boulingrin (cf. {@link PULL_OUT_DESTINATIONS}). Faux quand la
+ * destination ne départage rien (cf. {@link destinationStop}), et pour une course
+ * que le GTFS ne décrit pas : rien ne permet alors de la dire fausse.
+ */
+export function contradictsDestination(gtfs: StaticGtfs, tripId: string, destinationName: string): boolean {
+	const meta = gtfs.trips.get(tripId);
+	const stops = gtfs.tripStopSequences.get(tripId);
+	if (meta === undefined || stops === undefined) return false;
+
+	// Girouette de mise en ligne sur une course de l'autre sens : le véhicule sort du dépôt vers le départ
+	// de la sienne, la course prêtée n'est que celle dont il emprunte le tracé.
+	const pullOut = pullOutDestination(meta.routeId, destinationName);
+	if (pullOut !== undefined && pullOut.directionId !== meta.directionId) return true;
+
+	const required = destinationStop(meta.routeId, meta.directionId, destinationName);
+	return required !== undefined && !stops.some(({ stopId }) => stopId === required);
+}
+
+/**
+ * La mise en ligne qu'annonce cette girouette sur cette ligne (cf. {@link PULL_OUT_DESTINATIONS}) :
+ * le sens et le premier arrêt de la course vers laquelle le véhicule sort du dépôt. `undefined` pour
+ * toute autre girouette, et sans girouette.
+ */
+export function pullOutDestination(
+	routeId: string,
+	destinationName: string,
+): { directionId: number; originStopId: string } | undefined {
+	const wanted = normalizeStopName(destinationName);
+	if (!wanted) return undefined;
+
+	const entry = PULL_OUT_DESTINATIONS.find(
+		(candidate) => candidate.routeId === routeId && normalizeStopName(candidate.destination) === wanted,
+	);
+	return entry === undefined ? undefined : { directionId: entry.directionId, originStopId: entry.originStopId };
 }

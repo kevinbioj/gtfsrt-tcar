@@ -10,6 +10,7 @@ import {
 	ALERTS_POLL_INTERVAL,
 	BLOCK_CHANGE_CONFIRMATION,
 	DEPARTURE_CONFIRMATION,
+	DESTINATION_RECALIBRATION,
 	DETOURS_DB_PATH,
 	FEED_FETCH_TIMEOUT,
 	GTFS_CHECK_INTERVAL,
@@ -24,12 +25,14 @@ import {
 	LEGACY_TRIP_UPDATES_URL,
 	LINE_CARTRIDGES_INTERVAL,
 	LINE_CARTRIDGES_URL,
+	MAX_SHAPE_OFFSET,
 	MISSED_TRIP_FEED_STALENESS,
 	OFF_ROUTE_LIMIT,
 	ORIGIN_RADIUS,
 	PORT,
 	PREFERRED_POSITION_STALENESS,
 	PREMATURE_CLAIM_LEAD,
+	PULL_OUT_ATTACHMENT,
 	REALTIME_LINES,
 	RELAYED_NETWORKS,
 	ROAD_GRAPH_PATH,
@@ -38,6 +41,7 @@ import {
 	STATE_CACHE_PATH,
 	STATIC_GTFS_URL,
 	STOP_TIME_RETENTION,
+	STOPPED_AT_RADIUS,
 	TRIP_UPDATES_INTERVAL,
 	TRIP_UPDATES_URL,
 	UNDEPARTED_RADIUS,
@@ -107,10 +111,16 @@ import { useVehicleMonitoring } from "./gtfs-rt/use-vehicle-monitoring.js";
 import { awaitsDeparture, useVehicleRegistry } from "./gtfs-rt/use-vehicle-registry.js";
 import { type TimelineRecord, useVehicleTimeline } from "./gtfs-rt/use-vehicle-timeline.js";
 import { useVerificationFeed, type VerifiedVehicle } from "./gtfs-rt/use-verification-feed.js";
-import { isDepotDestination, verifyVehicle } from "./gtfs-rt/verify-vehicle.js";
+import {
+	contradictsDestination,
+	destinationStop,
+	isDepotDestination,
+	pullOutDestination,
+	verifyVehicle,
+} from "./gtfs-rt/verify-vehicle.js";
 import { useRoadGraph } from "./routing/road-graph.js";
 import { loadState, saveState } from "./state-cache.js";
-import { haversine } from "./utils/geometry.js";
+import { haversine, projectOnShape } from "./utils/geometry.js";
 import { entityNetwork, HOME_NETWORK, networkOf } from "./utils/network.js";
 import { useVehicleOccupancyStatuses } from "./utils/use-vehicle-occupancy-status.js";
 
@@ -215,6 +225,12 @@ const freshestSaeRecord = new Map<string, number>(restored?.freshestSaeRecords);
  * seul un relevé plus récent le lui rend.
  */
 const handovers = new Map<string, number>();
+/**
+ * Véhicule → course de mise en ligne qu'on lui a soi-même attribuée d'après sa girouette, et sa journée
+ * (cf. {@link PULL_OUT_DESTINATIONS}). Le SAE ne la lui annonce jamais, et le perd souvent en route : la
+ * course lui est gardée jusqu'à son arrivée (cf. `holdUntil`), contre les annonces de l'autre sens.
+ */
+const pullOuts = new Map<string, ServiceRun>();
 /**
  * Véhicule → empreinte de la position figée que le SAE lui prête sur une course pas encore entamée,
  * qu'on refuse tant qu'elle ne change pas (cf. `strayedFromOrigin`).
@@ -646,6 +662,9 @@ async function poll() {
 	let outdatedRecords = 0;
 	let undeparted = 0;
 	let keptOnVoiture = 0;
+	let branchRescues = 0;
+	let branchMismatches = 0;
+	let pullOutAttachments = 0;
 	/** Les véhicules dont la course vient d'être confirmée par la source, ce relevé-ci. */
 	const confirmed = new Set<string>();
 
@@ -676,7 +695,7 @@ async function poll() {
 	const latestVehicleUpdate = Math.max(0, ...records.map(({ vehicle }) => Number(vehicle.timestamp ?? 0)));
 	if (latestVehicleUpdate > 0) missedTrips.vehicleUpdated(latestVehicleUpdate, nowSeconds);
 
-	for (const { vehicleId, vehicle, reading, legacyTrip } of records) {
+	for (const { vehicleId, vehicle, reading, legacyTrip, alternatives } of records) {
 		if (!vehicle.trip?.tripId) continue;
 		if (reading.source === "astuce") preferredPositions += 1;
 
@@ -716,6 +735,97 @@ async function poll() {
 			(legacyTrip ? resolveNearestRun(staticGtfs.data, candidateDays, vehicle.trip.tripId, nowSeconds) : undefined);
 		if (run === undefined) unresolvedTrips += 1;
 		let tripId = run?.tripId ?? vehicle.trip.tripId;
+
+		// La destination du SAE impose un quai là où des courses de même ligne et de même sens divergent :
+		// la branche du métro au départ de Boulingrin, le quai d'arrivée vers Boulingrin (cf.
+		// {@link DESTINATION_STOPS}). Une course qui ne le dessert pas n'est pas la sienne, d'où qu'elle
+		// vienne. On le recale alors, dans l'ordre :
+		//  1. sur une autre course que les sources lui prêtent — ses autres entités SAE, l'autre flux, la
+		//     course de l'instantané SIRI, d'où vient la destination ;
+		//  2. sur la course qu'on lui publie déjà, si elle dessert le bon quai : l'annonce est ignorée ;
+		//  3. sur la course qui dessert le bon quai et dont l'horaire colle à sa position (cf.
+		//     `recalibrateOnDestination`).
+		// Faute de quoi l'annonce est écartée plus bas, une fois le mouvement relevé.
+		//
+		// Avant tout cela, la mise en ligne (cf. {@link PULL_OUT_DESTINATIONS}) : le métro qui sort du dépôt
+		// vers un départ d'Europe affiche « Europe », et le SAE lui prête une course de l'autre sens. On le
+		// rattache au prochain départ d'Europe que personne ne tient, et il le garde ensuite (cf.
+		// `pullOutAttachment`). Il est publié dans le sens de cette course, et non de l'annonce.
+		const destinationName = freshDestination(vehicleId, nowSeconds);
+		let branchMismatch: string | undefined;
+		const pullOut =
+			run === undefined ? undefined : pullOutAttachment(vehicleId, run, destinationName, candidateDays, nowSeconds);
+		if (pullOut !== undefined) {
+			if (!pullOut.kept) {
+				pullOutAttachments += 1;
+				console.warn(
+					`\t⤳ ${vehicleId.padEnd(4, " ")}  ${(vehicle.trip.routeId ?? "").padEnd(10, " ")} — girouette "${destinationName}" sur la course ${run?.tripId} : sortie du dépôt, rattaché au départ ${pullOut.run.tripId}.`,
+				);
+			}
+			run = pullOut.run;
+			tripId = pullOut.run.tripId;
+		} else if (run !== undefined && contradictsDestination(staticGtfs.data, run.tripId, destinationName)) {
+			const rejected = run.tripId;
+			const meta = staticGtfs.data.trips.get(rejected);
+			const fits = (candidate: ServiceRun | undefined): candidate is ServiceRun => {
+				if (candidate === undefined) return false;
+				const candidateMeta = staticGtfs.data.trips.get(candidate.tripId);
+				return (
+					candidateMeta !== undefined &&
+					candidateMeta.routeId === meta?.routeId &&
+					candidateMeta.directionId === meta.directionId &&
+					!contradictsDestination(staticGtfs.data, candidate.tripId, destinationName) &&
+					!runIsOver(candidate.tripId, candidate.date, candidateDays, nowSeconds)
+				);
+			};
+
+			const monitoredTrip = vehicleMonitoring.journeys?.get(vehicleId)?.tripId;
+			const rescue = [
+				...alternatives,
+				...(monitoredTrip === undefined ? [] : [{ tripId: monitoredTrip, legacy: false }]),
+			]
+				.map(({ tripId: candidate, legacy }) =>
+					legacy
+						? (resolveServiceRun(staticGtfs.data, candidateDays, candidate, nowSeconds) ??
+							resolveNearestRun(staticGtfs.data, candidateDays, candidate, nowSeconds))
+						: resolveServiceRun(staticGtfs.data, candidateDays, candidate, nowSeconds),
+				)
+				.find(fits);
+			const current = registry.run(vehicleId);
+
+			if (rescue !== undefined) {
+				branchRescues += 1;
+				console.warn(
+					`\t⑂ ${vehicleId.padEnd(4, " ")}  ${(vehicle.trip.routeId ?? "").padEnd(10, " ")} — course ${rejected} qui ne dessert pas le quai de "${destinationName}" : la source lui prête aussi ${rescue.tripId}, retenue.`,
+				);
+				run = rescue;
+				tripId = rescue.tripId;
+			} else if (fits(current)) {
+				// Celle qu'on lui publie dessert le bon quai : l'annonce est écartée plus bas, la course gardée.
+				branchMismatch = rejected;
+			} else {
+				const recalibrated =
+					meta === undefined
+						? undefined
+						: recalibrateOnDestination(
+								vehicleId,
+								meta.routeId,
+								meta.directionId,
+								destinationName,
+								reading.position,
+								candidateDays,
+								nowSeconds,
+							);
+				if (recalibrated !== undefined) {
+					branchRescues += 1;
+					console.warn(
+						`\t⌖ ${vehicleId.padEnd(4, " ")}  ${(vehicle.trip.routeId ?? "").padEnd(10, " ")} — course ${rejected} qui ne dessert pas le quai de "${destinationName}" : recalé sur ${recalibrated.run.tripId}, ${describeDelay(recalibrated.delay)} sur l'horaire.`,
+					);
+					run = recalibrated.run;
+					tripId = recalibrated.run.tripId;
+				} else branchMismatch = rejected;
+			}
+		}
 
 		// Une course que la source dit au rang de départ n'a pas dépassé son deuxième arrêt. Si le
 		// véhicule l'attendait déjà au terminus, la position qui l'en éloigne est celle, figée, que le SAE
@@ -779,7 +889,6 @@ async function poll() {
 
 		// La girouette tient ou lève le verrou de ligne quoi que la source annonce : elle seule dit si le
 		// véhicule a quitté la ligne où on l'a laissé (cf. `useLineLocks`).
-		const destinationName = freshDestination(vehicleId, nowSeconds);
 		const lockedRouteId = lineLocks.observe(vehicleId, destinationName, nowSeconds);
 
 		// Ligne sans vrai temps réel : la source y rebadge l'horaire théorique, sa course ne vaut rien.
@@ -823,7 +932,12 @@ async function poll() {
 		// publiée ne peut plus servir : le véhicule n'en a encore aucune, ou il a changé de ligne ou de
 		// sens — la course gardée serait alors fausse à coup sûr. La première course rattachée la
 		// remplacera.
-		const directionId = vehicle.trip.directionId ?? 0;
+		// Rattaché à sa mise en ligne, le véhicule roule dans le sens de cette course-là : l'annonce, prise
+		// dans l'autre, n'en dit rien.
+		const directionId =
+			pullOut !== undefined
+				? (staticGtfs.data.trips.get(pullOut.run.tripId)?.directionId ?? 0)
+				: (vehicle.trip.directionId ?? 0);
 		if (run === undefined && registry.runsOn(vehicleId, routeId, directionId)) {
 			console.warn(
 				`\t✘ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} — course "${vehicle.trip.tripId}" rattachée à aucune journée de service.`,
@@ -868,6 +982,29 @@ async function poll() {
 			continue;
 		}
 
+		// Course démentie par la destination, et rien sur quoi recaler le véhicule : on ne la relaie pas.
+		// Seule la position est rafraîchie, sur la course déjà publiée — à moins qu'elle aussi ne soit
+		// démentie : le véhicule sort alors sans course, jusqu'à ce qu'une bonne lui soit annoncée.
+		if (branchMismatch !== undefined) {
+			branchMismatches += 1;
+			console.warn(
+				`\t✘ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} — course ${branchMismatch} qui ne dessert pas le quai de "${destinationName}" : écartée.`,
+			);
+
+			const kept = registry.trip(vehicleId);
+			if (kept !== undefined && contradictsDestination(staticGtfs.data, kept, destinationName)) {
+				registry.release(vehicleId);
+				console.log(
+					`\t⊘ ${vehicleId.padEnd(4, " ")}  course ${kept} retirée : qui ne dessert pas le quai de "${destinationName}".`,
+				);
+			}
+
+			if (registry.refresh(vehicleId, movedPosition, timestamp, occupancyStatus, relocate(vehicleId, movedPosition)))
+				refreshed += 1;
+			else unknownVehicles += 1;
+			continue;
+		}
+
 		// Un bus reste sur sa voiture. Le SAE qui lui prête la course d'une autre se trompe presque
 		// toujours, et le temps de quelques relevés : on ne l'y croit qu'au bout de
 		// {@link BLOCK_CHANGE_CONFIRMATION} d'annonces sans retour à sa voiture, et seule sa position est
@@ -903,11 +1040,15 @@ async function poll() {
 
 			const currentVoiture = current === undefined ? undefined : voitureOf(current.tripId, current.date);
 			const claimedVoiture = voitureOf(run.tripId, run.date);
+			// Une course que la destination dément ne lie le véhicule à rien : il n'a jamais été sur cette
+			// voiture-là, et la course annoncée — qui, elle, dessert sa branche — passe sans attendre.
+			const astray = current !== undefined && contradictsDestination(staticGtfs.data, current.tripId, destinationName);
 			const bound =
 				current !== undefined &&
 				currentVoiture !== undefined &&
 				claimedVoiture !== undefined &&
 				currentVoiture !== claimedVoiture &&
+				!astray &&
 				!runIsOver(current.tripId, current.date, candidateDays, nowSeconds);
 
 			// Arrivé au bout de sa course, le véhicule qui patiente au quai d'où sa voiture repart attend le
@@ -925,7 +1066,8 @@ async function poll() {
 			// {@link BLOCK_CHANGE_CONFIRMATION}) : 844, 845, 857, 841, 848, 842, 840, chaque rame arrivée en
 			// retard. Le départ ainsi pris à une autre rame lui manquait aussi : perdue par le SAE au quai C,
 			// elle ne pouvait y être relevée (cf. `handOverAtTerminus`) tant que la première le tenait.
-			const own =
+			// Pas davantage sur la course de sa voiture si elle part sur l'autre branche que sa destination.
+			const continuation =
 				claimedVoiture !== undefined && claimedVoiture !== currentVoiture
 					? voitureContinuation(
 							vehicleId,
@@ -936,6 +1078,10 @@ async function poll() {
 							nowSeconds,
 						)
 					: undefined;
+			const own =
+				continuation !== undefined && contradictsDestination(staticGtfs.data, continuation.tripId, destinationName)
+					? undefined
+					: continuation;
 
 			if (own !== undefined && claimedVoiture !== undefined) {
 				keptOnVoiture += 1;
@@ -954,8 +1100,13 @@ async function poll() {
 				run = own;
 				tripId = own.tripId;
 				departsAt = departureOf(own, candidateDays);
-			} else if (!bound) blockChanges.delete(vehicleId);
-			else {
+			} else if (!bound) {
+				blockChanges.delete(vehicleId);
+				if (astray && currentVoiture !== claimedVoiture)
+					console.log(
+						`\t⇄ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} — change de voiture, course ${current?.tripId} qui ne dessert pas le quai de "${destinationName}" : ${currentVoiture} → ${claimedVoiture}.`,
+					);
+			} else {
 				// Loin de son terminus de départ, le véhicule roule : la course d'une autre voiture qui ne part
 				// que dans plus de {@link PREMATURE_CLAIM_LEAD} n'est pas la sienne. L'annonce n'est pas
 				// comptée, et ne le sera pas davantage à l'approche de ce départ.
@@ -1046,7 +1197,11 @@ async function poll() {
 			announcedRuns.set(vehicleId, sourceRun === undefined ? claimed : tripRun(sourceRun.tripId, sourceRun.date));
 
 			const holder = registry.holderOf(run.tripId, run.date, vehicleId, nowSeconds);
-			if (holder !== undefined && (announcedRuns.get(holder) ?? claimed) === claimed) {
+			// Un titulaire que sa destination envoie sur l'autre branche n'a pas cette course, quoi qu'il réclame.
+			const holderAstray =
+				holder !== undefined &&
+				contradictsDestination(staticGtfs.data, run.tripId, freshDestination(holder, nowSeconds));
+			if (holder !== undefined && !holderAstray && (announcedRuns.get(holder) ?? claimed) === claimed) {
 				heldByOther += 1;
 				console.warn(
 					`\t✘ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} — course ${tripId} tenue par ${holder}.`,
@@ -1061,14 +1216,26 @@ async function poll() {
 			if (holder !== undefined) {
 				registry.release(holder);
 				console.log(
-					`\t⇄ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} — reprend la course ${tripId} à ${holder}, qui en réclame une autre.`,
+					`\t⇄ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} — reprend la course ${tripId} à ${holder}, ${holderAstray ? "dont la destination la dément" : "qui en réclame une autre"}.`,
 				);
 			}
 		}
 
 		// La source annonce bien un quai et un rang, mais on ne les lit plus : ils sont recalculés ici
 		// comme ils le sont pour un véhicule qu'on ne sait pas vérifier, d'après la seule position.
-		const location = locateOn(vehicleId, tripId, movedPosition);
+		// En route vers le départ de sa mise en ligne, le véhicule n'est pas encore sur son tracé : il approche
+		// de son premier arrêt.
+		const located = locateOn(vehicleId, tripId, movedPosition);
+		const firstStop = pullOut === undefined ? undefined : staticGtfs.data.tripStopSequences.get(tripId)?.[0];
+		const location: VehicleLocation | undefined =
+			located ??
+			(firstStop === undefined
+				? undefined
+				: {
+						currentStopSequence: firstStop.stopSequence,
+						stopId: firstStop.stopId,
+						currentStatus: GtfsRealtime.transit_realtime.VehiclePosition.VehicleStopStatus.INCOMING_AT,
+					});
 
 		published += 1;
 		confirmed.add(vehicleId);
@@ -1103,6 +1270,7 @@ async function poll() {
 			departsAt,
 		);
 		lineLocks.lock(vehicleId, routeId, nowSeconds);
+		if (pullOut !== undefined && run !== undefined) pullOuts.set(vehicleId, run);
 
 		console.log(
 			`\t⛛ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} (${check.by}${describeStillness(movement, departsAt, nowSeconds)}) — ${describeLocation(location)}`,
@@ -1144,6 +1312,21 @@ async function poll() {
 		);
 	}
 
+	// Rattaché à sa mise en ligne d'après sa girouette, le véhicule garde sa course jusqu'à son arrivée,
+	// que la source le perde ou non en route : passé Avenue de Caen, le SAE perd souvent le métro qui
+	// gagne Europe, et ne le retrouve qu'à Technopôle (cf. {@link PULL_OUT_DESTINATIONS}). Sans quoi le
+	// départ partirait non honoré, et les suivantes de sa voiture avec lui. La garde est reprise à chaque
+	// relevé : une publication la lève.
+	for (const [vehicleId, pulled] of pullOuts) {
+		const current = registry.run(vehicleId);
+		if (current?.tripId !== pulled.tripId || current.date !== pulled.date) {
+			pullOuts.delete(vehicleId);
+			continue;
+		}
+		const arrival = runArrival(pulled.tripId, pulled.date, candidateDays);
+		if (arrival !== undefined) registry.holdUntil(vehicleId, arrival);
+	}
+
 	// Ce que les règles du relevé ne voient pas, faute d'annonce à juger : un véhicule ne garde pas une
 	// course finie, ni une qu'il ne suit plus — loin de son tracé depuis {@link OFF_ROUTE_LIMIT} sans que
 	// la source la lui confirme —, et une course n'a jamais deux véhicules (cf. `dedupe`). Il sort alors
@@ -1152,16 +1335,24 @@ async function poll() {
 	for (const { vehicleId, tripId, date, assignedAt, movedAt } of registry.assignments(nowSeconds)) {
 		const over = runIsOver(tripId, date, candidateDays, nowSeconds);
 		const lastOnRoute = vehicleLocator.locatedAt(vehicleId, tripId) ?? assignedAt;
+		// La mise en ligne commence loin de son tracé, et le SAE perd le véhicule en route : seule son
+		// arrivée la lui retire.
+		const pulledOut = pullOuts.get(vehicleId)?.tripId === tripId;
 		const offRoute =
+			!pulledOut &&
 			!confirmed.has(vehicleId) &&
 			vehicleLocator.hasRoute(tripId, nowSeconds) &&
 			movedAt - lastOnRoute > OFF_ROUTE_LIMIT;
-		if (!over && !offRoute) continue;
+		// Le véhicule qu'on n'a pas vu ce tour-ci — relevé figé, relève au terminus — garde une course que
+		// sa destination dément : on la lui retire aussi (cf. {@link DESTINATION_STOPS}).
+		const destinationName = freshDestination(vehicleId, nowSeconds);
+		const astray = !confirmed.has(vehicleId) && contradictsDestination(staticGtfs.data, tripId, destinationName);
+		if (!over && !offRoute && !astray) continue;
 
 		registry.release(vehicleId);
 		dropped += 1;
 		console.log(
-			`\t⊘ ${vehicleId.padEnd(4, " ")}  course ${tripId} retirée : ${over ? "finie" : `hors tracé depuis ${Math.round((movedAt - lastOnRoute) / 60)} min`}.`,
+			`\t⊘ ${vehicleId.padEnd(4, " ")}  course ${tripId} retirée : ${over ? "finie" : offRoute ? `hors tracé depuis ${Math.round((movedAt - lastOnRoute) / 60)} min` : `qui ne dessert pas le quai de "${destinationName}"`}.`,
 		);
 	}
 	for (const { vehicleId, tripId, keptBy } of registry.dedupe(nowSeconds)) {
@@ -1235,8 +1426,169 @@ async function poll() {
 	);
 
 	console.log(
-		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyTripCount} on its trip, ${records.length - legacyTripCount} on the SAE trip, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${outdatedRecords} older than already seen, ${undeparted} held at their origin, ${keptOnVoiture} kept on their voiture at a terminus, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${changingBlock} awaiting a block change (${unmannedVoitureClaims} onto an unmanned voiture, ${prematureClaims} onto a trip not yet due), ${finishedRuns} on a finished trip, ${regressions} back on a previous trip, ${handedOver} handed over at a terminus, ${awaitingHandover} silent since their handover, ${dropped} trips dropped, ${unlocated} unlocated, ${forgotten} forgotten; timeline: ${timeline.written} written in ${Math.round(timeline.elapsed)} ms).`,
+		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyTripCount} on its trip, ${records.length - legacyTripCount} on the SAE trip, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${outdatedRecords} older than already seen, ${undeparted} held at their origin, ${keptOnVoiture} kept on their voiture at a terminus, ${branchRescues} recalibrated on their destination, ${branchMismatches} contradicted by their destination, ${pullOutAttachments} attached to their pull-out, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${changingBlock} awaiting a block change (${unmannedVoitureClaims} onto an unmanned voiture, ${prematureClaims} onto a trip not yet due), ${finishedRuns} on a finished trip, ${regressions} back on a previous trip, ${handedOver} handed over at a terminus, ${awaitingHandover} silent since their handover, ${dropped} trips dropped, ${unlocated} unlocated, ${forgotten} forgotten; timeline: ${timeline.written} written in ${Math.round(timeline.elapsed)} ms).`,
 	);
+}
+
+/**
+ * La course sur laquelle recaler un véhicule dont la destination dément la course annoncée (cf.
+ * {@link DESTINATION_STOPS}) : parmi celles de la ligne et du sens qui desservent le quai qu'elle
+ * impose, celle dont l'horaire théorique, à l'endroit où le véhicule se projette sur son tracé, est le
+ * plus proche de maintenant — un retard pesant moitié moins qu'une avance, le cas étant bien plus
+ * courant. Il faut que l'écart reste dans {@link DESTINATION_RECALIBRATION}, que la course ne soit
+ * pas finie, et qu'aucun autre véhicule ne la tienne, sauf à ce que sa propre destination la dément.
+ *
+ * `undefined` quand aucune ne convient : rien ne dit alors laquelle il assure.
+ */
+function recalibrateOnDestination(
+	vehicleId: string,
+	routeId: string,
+	directionId: number,
+	destinationName: string,
+	position: GtfsRealtime.transit_realtime.IPosition,
+	days: readonly ServiceDay[],
+	nowSeconds: number,
+): { run: ServiceRun; delay: number } | undefined {
+	const required = destinationStop(routeId, directionId, destinationName);
+	const { latitude, longitude } = position;
+	if (required === undefined || typeof latitude !== "number" || typeof longitude !== "number") return undefined;
+
+	const gtfs = staticGtfs.data;
+	let best: { run: ServiceRun; delay: number; score: number } | undefined;
+	for (const day of days) {
+		for (const serviceId of day.services) {
+			for (const tripId of gtfs.serviceTrips.get(serviceId) ?? []) {
+				const meta = gtfs.trips.get(tripId);
+				if (meta?.routeId !== routeId || meta.directionId !== directionId) continue;
+
+				const stops = gtfs.tripStopSequences.get(tripId);
+				const departure = gtfs.tripDepartures.get(tripId);
+				const arrival = gtfs.tripArrivals.get(tripId);
+				if (stops === undefined || departure === undefined || arrival === undefined) continue;
+				if (!stops.some(({ stopId }) => stopId === required)) continue;
+				// Grossièrement d'abord : bien des courses du jour sont loin de maintenant.
+				if (
+					nowSeconds < day.midnight + departure - HANDOVER_MAX_LAYOVER ||
+					nowSeconds > day.midnight + arrival + DESTINATION_RECALIBRATION.late
+				)
+					continue;
+
+				const shape = gtfs.shapes.get(meta.shapeId);
+				const projection = shape === undefined ? undefined : projectOnShape(shape, { latitude, longitude });
+				if (projection === undefined || projection.offset > MAX_SHAPE_OFFSET) continue;
+
+				const scheduled = day.midnight + scheduledAt(stops, projection.distance);
+				const delay = nowSeconds - scheduled;
+				if (!Number.isFinite(delay)) continue;
+				const atOrigin = projection.distance <= (stops[0]?.distance ?? 0) + STOPPED_AT_RADIUS;
+				const allowedAdvance = atOrigin ? HANDOVER_MAX_LAYOVER : DESTINATION_RECALIBRATION.early;
+				if (delay > DESTINATION_RECALIBRATION.late || -delay > allowedAdvance) continue;
+
+				const run = { tripId, date: day.date };
+				if (runIsOver(tripId, day.date, days, nowSeconds)) continue;
+				const holder = registry.holderOf(tripId, day.date, vehicleId, nowSeconds);
+				if (holder !== undefined && !contradictsDestination(gtfs, tripId, freshDestination(holder, nowSeconds)))
+					continue;
+
+				const score = delay >= 0 ? delay : -2 * delay;
+				if (best === undefined || score < best.score) best = { run, delay, score };
+			}
+		}
+	}
+	return best === undefined ? undefined : { run: best.run, delay: best.delay };
+}
+
+/**
+ * La course de mise en ligne d'un véhicule auquel la source annonce `announced` (cf.
+ * {@link PULL_OUT_DESTINATIONS}), et si on la lui avait déjà attribuée. `undefined` quand l'annonce ne
+ * relève pas d'une mise en ligne, ou qu'aucun départ ne convient.
+ *
+ *  - Déjà rattaché, sa course pas encore finie : il la garde contre toute annonce de l'autre sens, que
+ *    sa girouette soit encore celle de la mise en ligne ou qu'on l'ignore ce relevé-ci — l'instantané
+ *    SIRI, rechargé toutes les cinq minutes, n'a pas toujours le véhicule. Une autre girouette, celle
+ *    de la course suivante au terminus, le rend aux règles ordinaires.
+ *  - Sinon, sa girouette doit être celle d'une mise en ligne, et l'annonce dans l'autre sens : il est
+ *    rattaché au départ que personne ne tient, de la ligne et du premier arrêt de la mise en ligne,
+ *    dans la fenêtre {@link PULL_OUT_ATTACHMENT} — le plus proche s'il y en a plusieurs.
+ */
+function pullOutAttachment(
+	vehicleId: string,
+	announced: ServiceRun,
+	destinationName: string,
+	days: readonly ServiceDay[],
+	nowSeconds: number,
+): { run: ServiceRun; kept: boolean } | undefined {
+	const gtfs = staticGtfs.data;
+	const meta = gtfs.trips.get(announced.tripId);
+	if (meta === undefined) return undefined;
+
+	const attached = pullOuts.get(vehicleId);
+	const current = registry.run(vehicleId);
+	const arrival = attached === undefined ? undefined : runArrival(attached.tripId, attached.date, days);
+	if (
+		attached !== undefined &&
+		current?.tripId === attached.tripId &&
+		current.date === attached.date &&
+		arrival !== undefined &&
+		nowSeconds < arrival
+	) {
+		// La course suivante de sa voiture, que le SAE lui rend au terminus, n'est pas une annonce à
+		// écarter : elle suit les règles ordinaires.
+		if (voitureOf(announced.tripId, announced.date) === voitureOf(attached.tripId, attached.date)) return undefined;
+
+		const attachedMeta = gtfs.trips.get(attached.tripId);
+		const stillPullingOut =
+			destinationName === "" || pullOutDestination(attachedMeta?.routeId ?? "", destinationName) !== undefined;
+		if (stillPullingOut && attachedMeta?.directionId !== meta.directionId) return { run: attached, kept: true };
+		return undefined;
+	}
+
+	const pullOut = pullOutDestination(meta.routeId, destinationName);
+	if (pullOut === undefined || pullOut.directionId === meta.directionId) return undefined;
+
+	let best: { run: ServiceRun; departure: number } | undefined;
+	for (const day of days) {
+		for (const serviceId of day.services) {
+			for (const tripId of gtfs.serviceTrips.get(serviceId) ?? []) {
+				const candidate = gtfs.trips.get(tripId);
+				if (candidate?.routeId !== meta.routeId || candidate.directionId !== pullOut.directionId) continue;
+				if (gtfs.tripStopSequences.get(tripId)?.[0]?.stopId !== pullOut.originStopId) continue;
+
+				const scheduled = gtfs.tripDepartures.get(tripId);
+				if (scheduled === undefined) continue;
+				const departure = day.midnight + scheduled;
+				if (departure < nowSeconds - PULL_OUT_ATTACHMENT.late || departure > nowSeconds + PULL_OUT_ATTACHMENT.lead)
+					continue;
+				if (best !== undefined && departure >= best.departure) continue;
+
+				if (runIsOver(tripId, day.date, days, nowSeconds)) continue;
+				if (registry.holderOf(tripId, day.date, vehicleId, nowSeconds) !== undefined) continue;
+				best = { run: { tripId, date: day.date }, departure };
+			}
+		}
+	}
+	return best === undefined ? undefined : { run: best.run, kept: false };
+}
+
+/**
+ * L'horaire théorique de la course à cette abscisse de son tracé, en secondes depuis minuit de sa
+ * journée de service : interpolé entre les deux arrêts qui l'encadrent, borné au premier et au dernier.
+ */
+function scheduledAt(stops: readonly TripStop[], distance: number): number {
+	const next = stops.findIndex((stop) => stop.distance >= distance);
+	if (next <= 0) return (next === 0 ? stops[0] : stops.at(-1))?.arrival ?? 0;
+
+	const from = stops[next - 1] as TripStop;
+	const to = stops[next] as TripStop;
+	const span = to.distance - from.distance;
+	return span <= 0 ? to.arrival : from.arrival + ((to.arrival - from.arrival) * (distance - from.distance)) / span;
+}
+
+/** « 3 min de retard », « 1 min d'avance », « à l'heure ». */
+function describeDelay(delay: number): string {
+	const minutes = Math.round(Math.abs(delay) / 60);
+	if (minutes === 0) return "à l'heure";
+	return `${minutes} min ${delay > 0 ? "de retard" : "d'avance"}`;
 }
 
 /**
@@ -1746,6 +2098,12 @@ type VehicleRecord = {
 	};
 	/** La course vient d'Astuce, nommée d'après son propre GTFS puis rapportée au nôtre. */
 	legacyTrip: boolean;
+	/**
+	 * Les autres courses que les sources prêtent au véhicule ce tour-ci, rapportées au GTFS publié :
+	 * celles de ses autres entités SAE fraîches, et celle de l'autre flux. Elles ne servent qu'à
+	 * remplacer une course que sa destination dément (cf. `contradictsDestination`).
+	 */
+	alternatives: { tripId: string; legacy: boolean }[];
 };
 
 /**
@@ -1783,6 +2141,18 @@ function vehicleRecords(
 	nowSeconds: number,
 ): { records: VehicleRecord[]; outdated: number } {
 	const sae = new Map<string, GtfsRealtime.transit_realtime.IVehiclePosition>();
+	// Le flux SAE a une entité par course : un véhicule peut y figurer sous plusieurs, dont une seule est
+	// retenue (cf. `currentVehicleRecords`). Les autres restent des recours.
+	const saeTrips = new Map<string, Set<string>>();
+	for (const { vehicle } of feed.entity ?? []) {
+		const vehicleId = sourceVehicleId(vehicle?.vehicle?.id);
+		const tripId = vehicle?.trip?.tripId;
+		if (vehicleId === undefined || !tripId || nowSeconds - Number(vehicle?.timestamp ?? 0) > VEHICLE_STALENESS)
+			continue;
+		const trips = saeTrips.get(vehicleId) ?? new Set<string>();
+		trips.add(tripId);
+		saeTrips.set(vehicleId, trips);
+	}
 	let outdated = 0;
 	for (const vehicle of currentVehicleRecords(feed)) {
 		const vehicleId = sourceVehicleId(vehicle.vehicle?.id);
@@ -1812,13 +2182,32 @@ function vehicleRecords(
 		// Ni position Astuce assez fraîche, ni relevé SAE : rien à situer ce tour-ci.
 		if (reading === undefined) continue;
 
-		if (verified?.tripId === undefined || age > LEGACY_TRIP_STALENESS) {
-			if (fromSae !== undefined) records.push({ vehicleId, vehicle: fromSae, reading, legacyTrip: false });
+		const legacyTripId =
+			verified?.tripId === undefined
+				? undefined
+				: (matchLegacyTrip(legacyGtfs.trips, staticGtfs.data, verified.tripId) ?? `${HOME_NETWORK}:${verified.tripId}`);
+		const alternativesTo = (retained: string | null | undefined) => [
+			...[...(saeTrips.get(vehicleId) ?? [])]
+				.filter((tripId) => tripId !== retained)
+				.map((tripId) => ({ tripId, legacy: false })),
+			...(legacyTripId !== undefined && legacyTripId !== retained && age <= VERIFICATION_STALENESS
+				? [{ tripId: legacyTripId, legacy: true }]
+				: []),
+		];
+
+		if (verified === undefined || legacyTripId === undefined || age > LEGACY_TRIP_STALENESS) {
+			if (fromSae !== undefined)
+				records.push({
+					vehicleId,
+					vehicle: fromSae,
+					reading,
+					legacyTrip: false,
+					alternatives: alternativesTo(fromSae.trip?.tripId),
+				});
 			continue;
 		}
 
-		const tripId =
-			matchLegacyTrip(legacyGtfs.trips, staticGtfs.data, verified.tripId) ?? `${HOME_NETWORK}:${verified.tripId}`;
+		const tripId = legacyTripId;
 		records.push({
 			vehicleId,
 			vehicle: {
@@ -1832,6 +2221,7 @@ function vehicleRecords(
 			},
 			reading,
 			legacyTrip: true,
+			alternatives: alternativesTo(tripId),
 		});
 	}
 
