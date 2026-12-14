@@ -40,6 +40,13 @@ export const TABS: { value: MissedTripTab; label: string; keeps: (trip: MissedTr
 	{ value: "all", label: "Toutes", keeps: () => true },
 ];
 
+/**
+ * Ce que comptent les compteurs : les courses supprimées à l'instant, quel qu'en soit le motif. Celles
+ * dont le départ n'est pas venu — supprimées d'avance ou à la main pour plus tard — se signalent à part
+ * (cf. `LineHint`).
+ */
+const isCounted = (trip: MissedTripDto) => !trip.upcoming;
+
 const REASONS: Record<MissedReason, string> = {
 	orphan: "Sans véhicule rattaché",
 	manual: "Supprimée à la main",
@@ -90,7 +97,7 @@ export function MissedTripsPage() {
 		return (routes.data ?? []).filter((route) => used.has(route.routeId));
 	}, [groups, routes.data]);
 	// La ligne choisie, et les courses terminées seulement si on les demande : les compteurs des onglets
-	// se comptent là-dessus, comme ce qui s'affiche.
+	// se comptent là-dessus, comme ce qui s'affiche — sur les seules courses supprimées à l'instant.
 	const onLine = groups
 		.filter((group) => line === "all" || group.line.routeId === line)
 		.map((group) => ({
@@ -102,7 +109,10 @@ export function MissedTripsPage() {
 		}));
 	const widths = useColumnWidths(groups);
 	const count = (value: MissedTripTab) =>
-		onLine.flatMap(tripsOf).filter(TABS.find((entry) => entry.value === value)?.keeps ?? (() => false)).length;
+		onLine
+			.flatMap(tripsOf)
+			.filter(isCounted)
+			.filter(TABS.find((entry) => entry.value === value)?.keeps ?? (() => false)).length;
 	const keeps = TABS.find((entry) => entry.value === tab)?.keeps ?? (() => true);
 	const visible = onLine
 		.map((group) => ({
@@ -193,7 +203,7 @@ export function MissedTripsPage() {
 									route={routes.data?.find((route) => route.routeId === group.line.routeId)}
 								/>
 							}
-							hint={plural(tripsOf(group).length, "course")}
+							hint={<LineHint trips={tripsOf(group)} />}
 						>
 							<div className="overflow-x-auto">
 								<Table
@@ -249,8 +259,14 @@ function MissedTripRow({ trip }: { trip: MissedTripDto }) {
 
 	return (
 		// Une course terminée — arrivée théorique passée — se grise : elle n'intéresse plus que l'historique.
-		// Le survol la rend lisible, le temps d'y regarder de près.
-		<TableRow className={cn(trip.finished && "opacity-55 grayscale transition hover:opacity-100 hover:grayscale-0")}>
+		// Le survol la rend lisible, le temps d'y regarder de près. Une course dont le départ n'est pas venu se
+		// teinte : elle n'est pas encore comptée, mais elle manquera.
+		<TableRow
+			className={cn(
+				trip.finished && "opacity-55 grayscale transition hover:opacity-100 hover:grayscale-0",
+				trip.upcoming && trip.restoredAt === null && "bg-warning/60 hover:bg-warning",
+			)}
+		>
 			{/* La voiture du `block_id`, « 01-03 » : la voiture 03 de F1. */}
 			<TableCell className="font-mono">{trip.vehicle ?? <span className="text-muted-foreground">—</span>}</TableCell>
 			{/* Le `trip_id` du GTFS, sans le préfixe du réseau : « TCAR:1716 » se lit « 1716 ». */}
@@ -272,7 +288,11 @@ function MissedTripRow({ trip }: { trip: MissedTripDto }) {
 			<TableCell className="font-mono">{formatClock(trip.detectedAt).slice(0, 5)}</TableCell>
 			<TableCell>
 				{trip.restoredAt === null ? (
-					<StatusPill tone="danger">Supprimée</StatusPill>
+					trip.upcoming ? (
+						<StatusPill tone="warning">Supprimée d'avance</StatusPill>
+					) : (
+						<StatusPill tone="danger">Supprimée</StatusPill>
+					)
 				) : (
 					<StatusPill tone="caution">Rétablie à {formatClock(trip.restoredAt).slice(0, 5)}</StatusPill>
 				)}
@@ -317,6 +337,20 @@ function MissedTripRow({ trip }: { trip: MissedTripDto }) {
 				)}
 			</TableCell>
 		</TableRow>
+	);
+}
+
+/**
+ * Le décompte d'une carte : les courses supprimées à l'instant (cf. `isCounted`), puis à part celles
+ * supprimées d'avance, qui ne sont pas encore parties.
+ */
+function LineHint({ trips }: { trips: MissedTripDto[] }) {
+	const upcoming = trips.filter((trip) => trip.upcoming).length;
+	return (
+		<span className="flex items-center gap-2">
+			{plural(trips.filter(isCounted).length, "course")}
+			{upcoming > 0 ? <StatusPill tone="warning">{upcoming} à venir</StatusPill> : null}
+		</span>
 	);
 }
 

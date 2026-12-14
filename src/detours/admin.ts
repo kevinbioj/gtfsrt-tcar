@@ -195,7 +195,8 @@ export function adminRoutes(deps: AdminDependencies): Hono {
 				).length,
 				modifications: deps.modificationIndex.modifications.size,
 				provisionalStops: deps.store.provisionalStops.size,
-				// Celles qui sont supprimées en ce moment : une course arrivée à son terminus ne compte plus.
+				// Celles qui sont supprimées en ce moment : une course arrivée à son terminus ne compte plus, une
+				// course dont le départ n'est pas venu pas encore.
 				missedTrips: deps.missedTrips.counts(nowSeconds()).ongoing,
 			},
 			roadRouting: deps.roadGraph.available,
@@ -348,6 +349,7 @@ export function adminRoutes(deps: AdminDependencies): Hono {
 			const { routeId, directionId, blockId, departure, arrival } = trip.schedule;
 			const midnight = days.find(({ date }) => date === trip.date)?.midnight ?? 0;
 			const finished = midnight + arrival.time < now;
+			const upcoming = midnight + departure.time > now;
 
 			// Le dernier arrêt dont l'heure théorique est passée : la course est partie (cf.
 			// `MISSED_TRIP_GRACE`), son premier arrêt l'est donc toujours. L'horaire du GTFS chargé ne vaut
@@ -380,6 +382,7 @@ export function adminRoutes(deps: AdminDependencies): Hono {
 				arrival: arrival.time,
 				reference,
 				finished,
+				upcoming,
 				reason: trip.reason,
 				detectedAt: trip.detectedAt,
 				restoredAt: trip.restoredAt,

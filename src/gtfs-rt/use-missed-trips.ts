@@ -431,13 +431,15 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Rest
 
 		/**
 		 * Combien de courses sont publiées supprimées dans la journée, combien le sont en ce moment — celles
-		 * dont l'heure d'arrivée théorique n'est pas passée —, combien ont été rétablies, et combien ne
-		 * sont plus publiées supprimées faute de véhicule mis à jour (cf. {@link MISSED_TRIP_VEHICLE_SILENCE}).
-		 * `anticipated` : celles d'entre les publiées qui le sont d'avance, leur voiture n'ayant pas été honorée.
+		 * dont le départ théorique est passé et pas l'arrivée —, combien le sont pour plus tard — départ
+		 * théorique à venir —, combien ont été rétablies, et combien ne sont plus publiées supprimées faute
+		 * de véhicule mis à jour (cf. {@link MISSED_TRIP_VEHICLE_SILENCE}). `anticipated` : celles d'entre
+		 * les publiées qui le sont d'avance, leur voiture n'ayant pas été honorée.
 		 */
 		counts(nowSeconds: number): {
 			cancelled: number;
 			ongoing: number;
+			upcoming: number;
 			anticipated: number;
 			restored: number;
 			suspended: number;
@@ -445,6 +447,7 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Rest
 			const days = serviceDays(staticGtfs.data, [-1, 0, 1]);
 			let cancelled = 0;
 			let ongoing = 0;
+			let upcoming = 0;
 			let anticipated = 0;
 			let restored = 0;
 			let suspended = 0;
@@ -460,9 +463,11 @@ export function useMissedTrips(staticGtfs: { data: StaticGtfs }, restored?: Rest
 				cancelled += 1;
 				if (reason === "anticipated") anticipated += 1;
 				const midnight = days.find((day) => day.date === date)?.midnight;
-				if (midnight !== undefined && midnight + schedule.arrival.time >= nowSeconds) ongoing += 1;
+				if (midnight === undefined) continue;
+				if (midnight + schedule.departure.time > nowSeconds) upcoming += 1;
+				else if (midnight + schedule.arrival.time >= nowSeconds) ongoing += 1;
 			}
-			return { cancelled, ongoing, anticipated, restored, suspended };
+			return { cancelled, ongoing, upcoming, anticipated, restored, suspended };
 		},
 	};
 }

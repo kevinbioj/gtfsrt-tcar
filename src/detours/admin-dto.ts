@@ -468,6 +468,8 @@ export type MissedTripDto = {
 	reference: { name: string; time: number };
 	/** Son heure d'arrivée théorique est passée. */
 	finished: boolean;
+	/** Son heure de départ théorique n'est pas venue : supprimée pour plus tard, elle ne compte pas encore. */
+	upcoming: boolean;
 	reason: MissedReason;
 	/** Quand le producteur l'a constatée, en secondes epoch. */
 	detectedAt: number;
