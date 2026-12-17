@@ -389,6 +389,8 @@ export const HANDOVER_SILENCE = Temporal.Duration.from({ seconds: 90 }).total("s
  * Battement maximal entre l'arrivée d'une course à l'un des terminus de {@link HANDOVER_TERMINI} et le
  * départ de la suivante de sa voiture pour qu'on y bascule le véhicule perdu : au-delà, la voiture
  * marque une pause, ou rentre, et rien ne dit où le véhicule l'attend. Le métro en compte 4 à 12 minutes.
+ *
+ * Vaut aussi pour la relève au terminus de substitution d'une course déviée (cf. `detourTerminusRelay`).
  */
 export const HANDOVER_MAX_LAYOVER = Temporal.Duration.from({ minutes: 20 }).total("seconds");
 

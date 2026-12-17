@@ -60,6 +60,7 @@ import {
 } from "./config.js";
 import { adminRoutes } from "./detours/admin.js";
 import { buildDetourEntities } from "./detours/build-entities.js";
+import { detouredRun } from "./detours/itinerary.js";
 import { useLineCartridges } from "./detours/line-cartridges.js";
 import { useModificationIndex } from "./detours/modifications.js";
 import {
@@ -232,6 +233,20 @@ const handovers = new Map<string, number>();
  * course lui est gardée jusqu'à son arrivée (cf. `holdUntil`), contre les annonces de l'autre sens.
  */
 const pullOuts = new Map<string, ServiceRun>();
+/**
+ * Véhicule arrivé au terminus de substitution d'une course déviée → la course achevée (`from`), et la
+ * suivante de sa voiture sur laquelle on l'a soi-même basculé (`to`), cf. `detourTerminusRelay`.
+ *
+ * Une déviation qui supprime le terminus d'une ligne prive le SAE de son repère : il rattache la course
+ * suivante au passage du véhicule à ce terminus (MonitoredStop), qui n'arrive jamais. Il lui laisse donc
+ * la course achevée tout le trajet retour. Le 2026-12-17, la déviation du T1 par les boulevards fait
+ * terminer les courses vers le CHU à Saint-Hilaire. Le 6522, arrivé là à 13:16 sur la 5038, est reparti
+ * sur la 4442 de 13:17. Le SAE lui a laissé la 5038, publiée à rebours jusqu'à son arrivée + 15 min,
+ * puis plus aucune course.
+ *
+ * Tant que la source lui annonce `from`, on publie donc `to`, jusqu'à l'arrivée de `to`.
+ */
+const detourRelays = new Map<string, { from: ServiceRun; to: ServiceRun }>();
 /**
  * Véhicule → empreinte de la position figée que le SAE lui prête sur une course pas encore entamée,
  * qu'on refuse tant qu'elle ne change pas (cf. `strayedFromOrigin`).
@@ -628,6 +643,7 @@ async function poll() {
 	for (const vehicleId of blockChanges.keys()) if (!registry.has(vehicleId)) blockChanges.delete(vehicleId);
 	for (const vehicleId of lastRuns.keys()) if (!registry.has(vehicleId)) lastRuns.delete(vehicleId);
 	for (const vehicleId of handovers.keys()) if (!registry.has(vehicleId)) handovers.delete(vehicleId);
+	for (const vehicleId of detourRelays.keys()) if (!registry.has(vehicleId)) detourRelays.delete(vehicleId);
 	for (const vehicleId of undepartedSnapshots.keys())
 		if (!registry.has(vehicleId)) undepartedSnapshots.delete(vehicleId);
 	for (const [vehicleId, seenAt] of sourceSeenAt)
@@ -666,6 +682,7 @@ async function poll() {
 	let branchRescues = 0;
 	let branchMismatches = 0;
 	let pullOutAttachments = 0;
+	let detourRelayClaims = 0;
 	/** Les véhicules dont la course vient d'être confirmée par la source, ce relevé-ci. */
 	const confirmed = new Set<string>();
 
@@ -736,6 +753,20 @@ async function poll() {
 			(legacyTrip ? resolveNearestRun(staticGtfs.data, candidateDays, vehicle.trip.tripId, nowSeconds) : undefined);
 		if (run === undefined) unresolvedTrips += 1;
 		let tripId = run?.tripId ?? vehicle.trip.tripId;
+
+		// Arrivé au terminus de substitution d'une course déviée, le véhicule est reparti sur la suivante
+		// de sa voiture, mais le SAE lui laisse la course achevée (cf. `detourRelays`). Elle cède la place
+		// à la course de relève, comme si la source l'annonçait.
+		const relay = detourRelays.get(vehicleId);
+		let relayed: ServiceRun | undefined;
+		if (relay !== undefined && runIsOver(relay.to.tripId, relay.to.date, candidateDays, nowSeconds)) {
+			detourRelays.delete(vehicleId);
+		} else if (relay !== undefined && run?.tripId === relay.from.tripId && run.date === relay.from.date) {
+			relayed = relay.to;
+			run = relay.to;
+			tripId = relay.to.tripId;
+			detourRelayClaims += 1;
+		}
 
 		// La destination du SAE impose un quai là où des courses de même ligne et de même sens divergent :
 		// la branche du métro au départ de Boulingrin, le quai d'arrivée vers Boulingrin (cf.
@@ -835,8 +866,10 @@ async function poll() {
 		// d'un vrai relevé, et passe.
 		let observedPosition = reading.position;
 		const lastPublished = registry.entity(vehicleId)?.position;
+		// Le rang qu'annonce la source se rapporte à la course achevée, et non à la course de relève.
 		if (
 			reading.source === "cityway" &&
+			relayed === undefined &&
 			lastPublished &&
 			strayedFromOrigin(tripId, vehicle.currentStopSequence, reading.position, lastPublished)
 		) {
@@ -939,6 +972,10 @@ async function poll() {
 			pullOut !== undefined
 				? (staticGtfs.data.trips.get(pullOut.run.tripId)?.directionId ?? 0)
 				: (vehicle.trip.directionId ?? 0);
+		// La course de relève se publie dans son propre sens. La vérification, elle, reste faite sur le sens
+		// de l'annonce : le flux Astuce reprend la course que lui donne le SAE, et démentirait le bon.
+		const publishedDirectionId =
+			relayed === undefined ? directionId : (staticGtfs.data.trips.get(relayed.tripId)?.directionId ?? directionId);
 		if (run === undefined && registry.runsOn(vehicleId, routeId, directionId)) {
 			console.warn(
 				`\t✘ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} — course "${vehicle.trip.tripId}" rattachée à aucune journée de service.`,
@@ -1258,7 +1295,7 @@ async function poll() {
 				trip: {
 					tripId,
 					routeId,
-					directionId,
+					directionId: publishedDirectionId,
 					startTime: startTimeOf(staticGtfs.data, tripId),
 					startDate: run?.date,
 					scheduleRelationship: GtfsRealtime.transit_realtime.TripDescriptor.ScheduleRelationship.SCHEDULED,
@@ -1269,7 +1306,7 @@ async function poll() {
 				stopId: location
 					? canonicalStopId(staticGtfs.data, location.stopId, {
 							routeId,
-							directionId,
+							directionId: publishedDirectionId,
 							tripId,
 							stopSequence: location.currentStopSequence,
 						})
@@ -1285,8 +1322,18 @@ async function poll() {
 		if (pullOut !== undefined && run !== undefined) pullOuts.set(vehicleId, run);
 
 		console.log(
-			`\t⛛ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${directionId} (${check.by}${describeStillness(movement, departsAt, nowSeconds)}) — ${describeLocation(location)}`,
+			`\t⛛ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} ${publishedDirectionId} (${check.by}${relayed === undefined ? "" : ", relayed"}${describeStillness(movement, departsAt, nowSeconds)}) — ${describeLocation(location)}`,
 		);
+
+		if (run !== undefined && relayed === undefined) {
+			const next = detourTerminusRelay(vehicleId, run, location, candidateDays, nowSeconds);
+			if (next !== undefined) {
+				detourRelays.set(vehicleId, { from: run, to: next });
+				console.log(
+					`\t↻ ${vehicleId.padEnd(4, " ")}  ${routeId.padEnd(10, " ")} — au terminus de déviation de la course ${tripId} : relève sur la course ${next.tripId}.`,
+				);
+			}
+		}
 	}
 
 	// Le SAE perd les rames à quai à Boulingrin, et ne les retrouve qu'une fois reparties : on les bascule
@@ -1438,7 +1485,7 @@ async function poll() {
 	);
 
 	console.log(
-		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyTripCount} on its trip, ${records.length - legacyTripCount} on the SAE trip, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${outdatedRecords} older than already seen, ${undeparted} held at their origin, ${keptOnVoiture} kept on their voiture at a terminus, ${branchRescues} recalibrated on their destination, ${branchMismatches} contradicted by their destination, ${pullOutAttachments} attached to their pull-out, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${changingBlock} awaiting a block change (${unmannedVoitureClaims} onto an unmanned voiture, ${prematureClaims} onto a trip not yet due), ${finishedRuns} on a finished trip, ${regressions} back on a previous trip, ${handedOver} handed over at a terminus, ${awaitingHandover} silent since their handover, ${dropped} trips dropped, ${unlocated} unlocated, ${forgotten} forgotten; timeline: ${timeline.written} written in ${Math.round(timeline.elapsed)} ms).`,
+		`✓ ${registry.publishable(nowSeconds).size} positions (${published} verified, ${refreshed} position-only, ${deadheads} deadheading, ${preferredPositions} located by the legacy feed, ${legacyTripCount} on its trip, ${records.length - legacyTripCount} on the SAE trip, ${unresolvedTrips} unresolved trips, ${staleRecords} stale records, ${outdatedRecords} older than already seen, ${undeparted} held at their origin, ${keptOnVoiture} kept on their voiture at a terminus, ${branchRescues} recalibrated on their destination, ${branchMismatches} contradicted by their destination, ${pullOutAttachments} attached to their pull-out, ${detourRelayClaims} relayed at a detour terminus, ${unprovenVehicles} never moved, ${frozenVehicles} motionless, ${awaitedVehicles} awaiting departure, ${untrackedLines} on untracked lines, ${unknownVehicles} never published, ${heldByLock} held by line lock, ${heldByOther} on a trip held by another vehicle, ${changingBlock} awaiting a block change (${unmannedVoitureClaims} onto an unmanned voiture, ${prematureClaims} onto a trip not yet due), ${finishedRuns} on a finished trip, ${regressions} back on a previous trip, ${handedOver} handed over at a terminus, ${awaitingHandover} silent since their handover, ${dropped} trips dropped, ${unlocated} unlocated, ${forgotten} forgotten; timeline: ${timeline.written} written in ${Math.round(timeline.elapsed)} ms).`,
 	);
 }
 
@@ -1791,6 +1838,50 @@ function voitureContinuation(
 
 	if (!isAtOrigin(claimed.tripId, position) || !isAtOrigin(next.tripId, position)) return undefined;
 	if (runIsOver(next.tripId, next.date, days, nowSeconds)) return undefined;
+	if (registry.holderOf(next.tripId, next.date, vehicleId, nowSeconds) !== undefined) return undefined;
+	return next;
+}
+
+/**
+ * La course suivante de sa voiture, sur laquelle basculer le véhicule qui vient d'arriver au terminus
+ * de substitution de `run` (cf. `detourRelays`). `undefined` quand rien ne permet de l'y croire :
+ *
+ *  - la course n'est pas déviée, ou sa déviation garde le terminus : le dernier arrêt de l'itinéraire
+ *    dévié est celui de l'horaire, et le SAE l'y reconnaît comme à l'ordinaire ;
+ *  - le véhicule n'est pas à quai à ce dernier arrêt, ni au-delà (cf. `useVehicleLocator`) ;
+ *  - sa voiture n'a pas de course suivante sur la même ligne, dans les {@link HANDOVER_MAX_LAYOVER} de
+ *    l'arrivée théorique : elle s'arrête là, marque une pause, ou change de ligne ;
+ *  - un autre véhicule tient déjà cette course-là.
+ */
+function detourTerminusRelay(
+	vehicleId: string,
+	run: ServiceRun,
+	location: VehicleLocation | undefined,
+	days: readonly ServiceDay[],
+	nowSeconds: number,
+): ServiceRun | undefined {
+	if (location?.currentStatus !== GtfsRealtime.transit_realtime.VehiclePosition.VehicleStopStatus.STOPPED_AT)
+		return undefined;
+
+	const gtfs = staticGtfs.data;
+	const end = detouredRun(store.detourItineraries, run.tripId, nowSeconds)?.itinerary.stops.at(-1);
+	const terminus = gtfs.tripStopSequences.get(run.tripId)?.at(-1);
+	if (end === undefined || terminus === undefined || end.stopId === terminus.stopId) return undefined;
+	if (location.stopId !== end.stopId) return undefined;
+
+	const next = nextRunOfVoiture(run, days);
+	if (next === undefined || gtfs.trips.get(next.tripId)?.routeId !== gtfs.trips.get(run.tripId)?.routeId)
+		return undefined;
+
+	const scheduledArrival = gtfs.tripArrivals.get(run.tripId);
+	const nextDeparture = gtfs.tripDepartures.get(next.tripId);
+	if (
+		scheduledArrival === undefined ||
+		nextDeparture === undefined ||
+		nextDeparture - scheduledArrival > HANDOVER_MAX_LAYOVER
+	)
+		return undefined;
+
 	if (registry.holderOf(next.tripId, next.date, vehicleId, nowSeconds) !== undefined) return undefined;
 	return next;
 }
