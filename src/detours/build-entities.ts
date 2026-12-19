@@ -222,7 +222,7 @@ export function buildDetourEntities(
 				// trip updates : la course qui n'atteint la déviation qu'après sa fin ne la prend pas, celle
 				// partie avant son début mais qui l'atteint pendant la prend. Une déviation de ce soir se lit
 				// dès ce matin, sur les courses de ce soir.
-				const placed = matchOnTrip(applicable, schedule, gtfs.tripPatterns.get(tripId));
+				const placed = matchOnTrip(gtfs, applicable, schedule, gtfs.tripPatterns.get(tripId));
 				for (const entry of placed) served.add(entry.candidate.label);
 				const departsAt = Temporal.Instant.fromEpochMilliseconds((day.midnight + departure) * 1000);
 				// Ce n'est qu'entre les tronçons qui valent pour cette course que la priorité départage.
@@ -250,6 +250,7 @@ export function buildDetourEntities(
 					...removing,
 					...shapeOnly(
 						gtfs,
+						schedule,
 						matched.filter((entry) => !entry.candidate.removes),
 						removing,
 						problems,
@@ -447,7 +448,7 @@ export function countSelectableTrips(
 				const schedule = gtfs.tripStopSequences.get(tripId);
 				const patternId = gtfs.tripPatterns.get(tripId);
 				if (schedule === undefined || patternId === undefined) continue;
-				if (rangeOn(schedule, bounds) === undefined) continue;
+				if (rangeOn(schedule, bounds, gtfs.parentStations) === undefined) continue;
 
 				counts.set(patternId, (counts.get(patternId) ?? 0) + 1);
 			}
@@ -579,9 +580,11 @@ function collectCandidates(
  * Un tronçon n'est retenu que si l'horaire porte ses DEUX bornes, dans l'ordre : c'est ce qui écarte
  * les branches et les services partiels qui ne passent pas par le segment dévié, sans avoir à les
  * deviner. Sans borne aval, la course n'a qu'à desservir la borne amont : la plage va jusqu'à son
- * dernier arrêt. S'il nomme des tracés, la course doit en plus emprunter l'un d'eux.
+ * dernier arrêt. S'il nomme des tracés, la course doit en plus emprunter l'un d'eux. Une borne se
+ * contente d'un autre quai de sa station (cf. `rangeOn`).
  */
 function matchOnTrip(
+	gtfs: StaticGtfs,
 	candidates: readonly Candidate[],
 	schedule: TripStop[],
 	patternId: string | undefined,
@@ -590,7 +593,7 @@ function matchOnTrip(
 
 	for (const candidate of candidates) {
 		if (candidate.patternIds !== null && (patternId === undefined || !candidate.patternIds.has(patternId))) continue;
-		const range = rangeOn(schedule, candidate);
+		const range = rangeOn(schedule, candidate, gtfs.parentStations);
 		if (range !== undefined) matched.push({ candidate, startIndex: range.start, endIndex: range.end });
 	}
 
@@ -661,7 +664,8 @@ function mergeOverlaps(
 		if (previous === undefined || startIndex - 1 > previous.endIndex) {
 			merged.push({
 				parts: [candidate.label],
-				startStopId: candidate.startStopId,
+				// Le quai que la course dessert, qui peut n'être pas celui saisi (cf. `rangeOn`).
+				startStopId: (schedule[startIndex] as TripStop).stopId,
 				endStopId: (schedule[endIndex] as TripStop).stopId,
 				startIndex,
 				endIndex,
@@ -731,6 +735,7 @@ function mergeOverlaps(
  */
 function shapeOnly(
 	gtfs: StaticGtfs,
+	schedule: TripStop[],
 	matched: readonly Applicable[],
 	removing: readonly Modification[],
 	problems: Set<string>,
@@ -752,7 +757,7 @@ function shapeOnly(
 
 		published.push({
 			parts: [candidate.label],
-			startStopId: candidate.startStopId,
+			startStopId: (schedule[startIndex] as TripStop).stopId,
 			endStopId: null,
 			startIndex,
 			endIndex: startIndex,

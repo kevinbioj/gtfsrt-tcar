@@ -114,7 +114,7 @@ export function removesStops(
 	if (removedStopIds.has(startStopId) || removedStopIds.has(endStopId)) return true;
 
 	for (const { stops: sequence } of patternsOf(gtfs, routeId, directionId, patternIds)) {
-		const range = rangeOn(sequence, segment);
+		const range = rangeOn(sequence, segment, gtfs.parentStations);
 		if (range === undefined) continue;
 
 		for (let index = range.start; index <= range.end; index += 1) {
@@ -145,7 +145,7 @@ export function overlappingSegments(
 	bounds: readonly SegmentBounds[],
 ): [number, number] | undefined {
 	for (const { stops: sequence } of patternsOf(gtfs, routeId, directionId, patternIds)) {
-		const ranges = bounds.map((segment) => rangeOn(sequence, segment));
+		const ranges = bounds.map((segment) => rangeOn(sequence, segment, gtfs.parentStations));
 
 		for (let first = 0; first < ranges.length; first += 1) {
 			const a = ranges[first];
@@ -172,16 +172,46 @@ export type SegmentBounds = { startStopId: string | null; endStopId: string | nu
  * La plage d'un tronçon sur une suite d'arrêts — un tracé, l'horaire d'une course : les rangs de ses
  * deux bornes, ou `undefined` si la suite ne les porte pas dans l'ordre. Sans borne aval, la plage
  * finit au dernier arrêt de la suite : c'est le bout de CETTE course, quel qu'il soit.
+ *
+ * Une borne vaut pour sa STATION : à défaut du quai saisi, la suite peut porter un autre quai de la
+ * même station (`parentStations`). Le métro dessert Boulingrin à quai A, B, C ou D selon la branche,
+ * et une modification qui vise tous les tracés vers Boulingrin n'a qu'une borne aval à donner : sans
+ * cela, elle ne s'appliquerait qu'aux rames qui finissent au quai choisi. Le quai saisi garde la
+ * priorité, et le quai que la suite dessert est celui que l'on publie (cf. `mergeOverlaps`).
  */
 export function rangeOn(
 	sequence: readonly { stopId: string }[],
 	segment: SegmentBounds,
+	parentStations?: ReadonlyMap<string, string>,
 ): { start: number; end: number } | undefined {
 	if (segment.startStopId === null) return undefined;
-	const start = sequence.findIndex((stop) => stop.stopId === segment.startStopId);
+	const start = indexOfBound(sequence, segment.startStopId, parentStations, 0);
+	if (start === -1) return undefined;
 	const end =
-		segment.endStopId === null ? sequence.length - 1 : sequence.findIndex((stop) => stop.stopId === segment.endStopId);
-	return start === -1 || end === -1 || start > end ? undefined : { start, end };
+		segment.endStopId === null ? sequence.length - 1 : indexOfBound(sequence, segment.endStopId, parentStations, start);
+	return end === -1 || start > end ? undefined : { start, end };
+}
+
+/**
+ * Le rang d'une borne dans la suite, à partir de `from` : le quai saisi s'il y figure, sinon le
+ * premier quai de la même station, sinon -1.
+ */
+function indexOfBound(
+	sequence: readonly { stopId: string }[],
+	stopId: string,
+	parentStations: ReadonlyMap<string, string> | undefined,
+	from: number,
+): number {
+	for (let index = from; index < sequence.length; index += 1) {
+		if ((sequence[index] as { stopId: string }).stopId === stopId) return index;
+	}
+
+	const station = parentStations?.get(stopId);
+	if (station === undefined) return -1;
+	for (let index = from; index < sequence.length; index += 1) {
+		if (parentStations?.get((sequence[index] as { stopId: string }).stopId) === station) return index;
+	}
+	return -1;
 }
 
 /** Ces tracés visés comprennent-ils celui-ci ? Aucun tracé nommé, c'est les viser tous. */

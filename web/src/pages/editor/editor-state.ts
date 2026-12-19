@@ -291,14 +291,37 @@ export function deriveBounds(
 
 /** Les rangs des bornes d'un tronçon dans une suite d'arrêts, ou `undefined` (cf. `rangeOn` côté serveur). */
 export function rangeOn(
-	sequence: readonly { stopId: string }[],
+	sequence: readonly { stopId: string; stationId: string | null }[],
 	segment: Pick<SegmentState, "startStopId" | "endStopId">,
+	stations: ReadonlyMap<string, string | null>,
 ) {
 	if (segment.startStopId === null) return undefined;
-	const start = sequence.findIndex((stop) => stop.stopId === segment.startStopId);
+	const start = indexOfBound(sequence, segment.startStopId, stations, 0);
+	if (start === -1) return undefined;
 	const end =
-		segment.endStopId === null ? sequence.length - 1 : sequence.findIndex((stop) => stop.stopId === segment.endStopId);
-	return start === -1 || end === -1 || start > end ? undefined : { start, end };
+		segment.endStopId === null ? sequence.length - 1 : indexOfBound(sequence, segment.endStopId, stations, start);
+	return end === -1 || start > end ? undefined : { start, end };
+}
+
+/** La station de chaque quai des tracés : une borne vaut pour tous les quais de sa station. */
+function stationsOf(patterns: readonly DetailPatternDto[]): Map<string, string | null> {
+	const stations = new Map<string, string | null>();
+	for (const pattern of patterns) for (const stop of pattern.sequence) stations.set(stop.stopId, stop.stationId);
+	return stations;
+}
+
+/** Le quai saisi s'il est sur la suite, sinon le premier quai de sa station, à partir de `from`. */
+function indexOfBound(
+	sequence: readonly { stopId: string; stationId: string | null }[],
+	stopId: string,
+	stations: ReadonlyMap<string, string | null>,
+	from: number,
+): number {
+	const exact = sequence.findIndex((stop, index) => index >= from && stop.stopId === stopId);
+	if (exact !== -1) return exact;
+	const station = stations.get(stopId) ?? null;
+	if (station === null) return -1;
+	return sequence.findIndex((stop, index) => index >= from && stop.stationId === station);
 }
 
 /** Les arrêts de la plage d'un tronçon, sur tous les tracés cochés qui la portent. */
@@ -306,9 +329,10 @@ export function rangeStops(
 	segment: Pick<SegmentState, "startStopId" | "endStopId">,
 	patterns: readonly DetailPatternDto[],
 ): string[] {
+	const stations = stationsOf(patterns);
 	const stops = new Set<string>();
 	for (const pattern of patterns) {
-		const range = rangeOn(pattern.sequence, segment);
+		const range = rangeOn(pattern.sequence, segment, stations);
 		if (range === undefined) continue;
 		for (const stop of pattern.sequence.slice(range.start, range.end + 1)) stops.add(stop.stopId);
 	}
@@ -324,8 +348,10 @@ export function referenceOf(
 	segment: Pick<SegmentState, "startStopId">,
 	patterns: readonly DetailPatternDto[],
 ): SequenceStopDto | null {
+	if (segment.startStopId === null) return null;
+	const stations = stationsOf(patterns);
 	for (const pattern of patterns) {
-		const index = pattern.sequence.findIndex((stop) => stop.stopId === segment.startStopId);
+		const index = indexOfBound(pattern.sequence, segment.startStopId, stations, 0);
 		if (index === -1) continue;
 		return index === 0 ? null : (pattern.sequence[index - 1] as SequenceStopDto);
 	}
@@ -342,8 +368,9 @@ export function nominalTravel(
 	segment: Pick<SegmentState, "startStopId" | "endStopId">,
 	patterns: readonly DetailPatternDto[],
 ): { from: SequenceStopDto; to: SequenceStopDto; seconds: number } | null {
+	const stations = stationsOf(patterns);
 	for (const pattern of patterns) {
-		const range = rangeOn(pattern.sequence, segment);
+		const range = rangeOn(pattern.sequence, segment, stations);
 		if (range === undefined || segment.endStopId === null) continue;
 		const from = pattern.sequence[range.start === 0 ? 0 : range.start - 1] as SequenceStopDto;
 		const to = pattern.sequence[range.end + 1];

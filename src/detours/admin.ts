@@ -2028,6 +2028,7 @@ function detail(modification: ResolvedModification, deps: AdminDependencies): Mo
 			name: gtfs.stopNames.get(stop.stopId) ?? stop.name,
 			...(gtfs.stopCoordinates.get(stop.stopId) ?? { latitude: null, longitude: null }),
 			removed: modification.removedStopIds.has(stop.stopId),
+			stationId: gtfs.parentStations.get(stop.stopId) ?? null,
 			offset: offsets.get(pattern.patternId)?.[rank] ?? null,
 		})),
 	}));

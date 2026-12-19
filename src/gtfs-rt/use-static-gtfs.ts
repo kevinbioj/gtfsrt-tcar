@@ -180,6 +180,12 @@ export type StaticGtfs = {
 	 */
 	stations: Map<string, Station>;
 	/**
+	 * stopId → station parente du quai (`parent_station`). Les quais d'une même station se valent
+	 * comme bornes d'une modification : les quatre quais du métro à Boulingrin, que chaque course
+	 * dessert selon sa branche (cf. `rangeOn`).
+	 */
+	parentStations: Map<string, string>;
+	/**
 	 * stopId → quai ou station qui le remplace (`merged_stops.txt`). Le GTFS de tout Astuce fusionne
 	 * les arrêts que deux réseaux partagent : ceux de TAE disparaissent au profit de ceux de TCAR, mais
 	 * le temps réel de TAE continue de les citer (cf. {@link canonicalStopId}).
@@ -534,6 +540,7 @@ async function loadGtfs(url: string): Promise<{ data: StaticGtfs; signature: str
 		shapes: new Map(),
 		fareAreas: new Map(),
 		stations: new Map(),
+		parentStations: new Map(),
 		mergedStops: new Map(),
 		splitStops: new Map(),
 		splitTrips: new Map(),
@@ -572,7 +579,7 @@ async function loadGtfs(url: string): Promise<{ data: StaticGtfs; signature: str
 		}
 
 		const decoder = new TextDecoder();
-		const { stopNameIndex, stopKeyIndex, idToName, coordinates, stations } = buildStops(
+		const { stopNameIndex, stopKeyIndex, idToName, coordinates, stations, parentStations } = buildStops(
 			decoder.decode(files["stops.txt"]),
 		);
 		const { routeDirections, tripMeta, serviceTrips } = buildTrips(decoder.decode(files["trips.txt"]));
@@ -663,6 +670,7 @@ async function loadGtfs(url: string): Promise<{ data: StaticGtfs; signature: str
 				shapes,
 				fareAreas,
 				stations,
+				parentStations,
 				mergedStops,
 				splitStops,
 				splitTrips,
@@ -683,15 +691,17 @@ function buildStops(csv: string): {
 	idToName: Map<string, string>;
 	coordinates: Map<string, Coordinates>;
 	stations: Map<string, Station>;
+	parentStations: Map<string, string>;
 } {
 	const stopNameIndex = new Map<string, Set<string>>();
 	const stopKeyIndex = new Map<string, Set<string>>();
 	const idToName = new Map<string, string>();
 	const coordinates = new Map<string, Coordinates>();
 	const stations = new Map<string, Station>();
+	const parentStations = new Map<string, string>();
 	const rows = parseCsv(csv);
 	const header = rows.next().value;
-	if (!header) return { stopNameIndex, stopKeyIndex, idToName, coordinates, stations };
+	if (!header) return { stopNameIndex, stopKeyIndex, idToName, coordinates, stations, parentStations };
 
 	const idCol = header.indexOf("stop_id");
 	const nameCol = header.indexOf("stop_name");
@@ -699,7 +709,8 @@ function buildStops(csv: string): {
 	const latitudeCol = header.indexOf("stop_lat");
 	const longitudeCol = header.indexOf("stop_lon");
 	const locationTypeCol = header.indexOf("location_type");
-	if (idCol === -1 || nameCol === -1) return { stopNameIndex, stopKeyIndex, idToName, coordinates, stations };
+	if (idCol === -1 || nameCol === -1)
+		return { stopNameIndex, stopKeyIndex, idToName, coordinates, stations, parentStations };
 
 	const stationNames = new Map<string, string>();
 	const stationStopIds = new Map<string, Set<string>>();
@@ -729,6 +740,7 @@ function buildStops(csv: string): {
 
 		const parent = parentCol === -1 ? "" : (row[parentCol] ?? "");
 		if (parent) {
+			parentStations.set(stopId, parent);
 			let siblings = stationStopIds.get(parent);
 			if (siblings === undefined) {
 				siblings = new Set();
@@ -754,7 +766,7 @@ function buildStops(csv: string): {
 		indexStopName(stopNameIndex, stopKeyIndex, stationName, stopIds);
 	}
 
-	return { stopNameIndex, stopKeyIndex, idToName, coordinates, stations };
+	return { stopNameIndex, stopKeyIndex, idToName, coordinates, stations, parentStations };
 }
 
 function indexStopName(

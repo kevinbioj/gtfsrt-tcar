@@ -137,6 +137,8 @@ export type SequenceStopDto = {
 	latitude: number | null;
 	longitude: number | null;
 	removed: boolean;
+	/** Station parente du quai, `null` s'il n'en a pas : les quais d'une station se valent comme bornes. */
+	stationId: string | null;
 	/** Temps théorique depuis le premier arrêt du tracé, en secondes (médiane de ses courses) ; `null` : inconnu. */
 	offset: number | null;
 };

@@ -522,7 +522,7 @@ function resolveOverrides(
 
 		for (const pattern of gtfs.routePatterns.get(routeId)?.get(directionId) ?? []) {
 			const placements = group
-				.flatMap((modification) => placementsOn(modification, pattern))
+				.flatMap((modification) => placementsOn(gtfs, modification, pattern))
 				.sort((a, b) => b.priority - a.priority);
 
 			const kept: Placement[] = [];
@@ -559,8 +559,8 @@ function resolveOverrides(
 export function collides(a: ResolvedModification, b: ResolvedModification, gtfs: StaticGtfs): boolean {
 	if (a.routeId !== b.routeId || a.directionId !== b.directionId) return false;
 	return patternsOf(gtfs, a).some((pattern) => {
-		const theirs = placementsOn(b, pattern);
-		return placementsOn(a, pattern).some((mine) => theirs.some((other) => overlaps(mine, other)));
+		const theirs = placementsOn(gtfs, b, pattern);
+		return placementsOn(gtfs, a, pattern).some((mine) => theirs.some((other) => overlaps(mine, other)));
 	});
 }
 
@@ -576,12 +576,12 @@ function patternsOf(gtfs: StaticGtfs, modification: ResolvedModification): Route
  * tronçon dont le tracé ne porte pas les deux bornes dans l'ordre — il ne s'y applique pas. Sans
  * borne aval, la plage va jusqu'au bout du tracé (cf. `rangeOn`).
  */
-function placementsOn(modification: ResolvedModification, pattern: RoutePattern): Placement[] {
+function placementsOn(gtfs: StaticGtfs, modification: ResolvedModification, pattern: RoutePattern): Placement[] {
 	if (modification.patternIds.length > 0 && !modification.patternIds.includes(pattern.patternId)) return [];
 
 	const placements: Placement[] = [];
 	modification.record.segments.forEach((segment, rank) => {
-		const range = rangeOn(pattern.stops, segment);
+		const range = rangeOn(pattern.stops, segment, gtfs.parentStations);
 		if (range === undefined) return;
 		placements.push({ uid: modification.uid, rank, priority: modification.record.priority, ...range });
 	});
